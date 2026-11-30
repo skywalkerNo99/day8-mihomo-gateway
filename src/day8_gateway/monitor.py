@@ -13,7 +13,7 @@ PROBE = 'https://www.gstatic.com/generate_204'
 LOG_TIMEZONE = timezone(timedelta(hours=8))
 
 
-def snapshot(url, secret):
+def snapshot(url, secret, *, probe_routes=True):
     def probe(name):
         try:
             query = urlencode({'url': PROBE, 'timeout': 5000})
@@ -26,8 +26,10 @@ def snapshot(url, secret):
         return {'online': False, 'ms': None}
 
     names = [config.TRANSPORT, config.EGRESS]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        nodes = dict(zip(names, pool.map(probe, names)))
+    nodes = {}
+    if probe_routes:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            nodes = dict(zip(names, pool.map(probe, names)))
     table = controller.request(url, secret, '/connections')
     return {'ok': True, 'nodes': nodes, 'connections': len(table.get('connections') or []),
             'upload': table.get('uploadTotal', 0), 'download': table.get('downloadTotal', 0)}

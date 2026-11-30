@@ -11,7 +11,6 @@ from . import config, node_updates
 
 KINDS = {'exact': 'DOMAIN', 'suffix': 'DOMAIN-SUFFIX', 'keyword': 'DOMAIN-KEYWORD'}
 TARGETS = (config.TRANSPORT, config.EGRESS, 'DIRECT', 'REJECT')
-DIRECT_DNS = 'https://223.5.5.5/dns-query'
 AAD = b'day8-local-domain-policy-v1'
 LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 
@@ -101,11 +100,11 @@ class Policy:
         proxies = list(self.proxies)
         dns = dict(self.dns)
         if interface:
-            proxies.append({'name': 'Physical-direct', 'type': 'direct', 'udp': False,
+            proxies.append({'name': config.PHYSICAL_DIRECT, 'type': 'direct', 'udp': False,
                             'interface-name': interface})
             # Resolve DIRECT destinations through the same physical uplink, so
             # CDN selection does not inherit the VPN resolver's network location.
-            dns['direct-nameserver'] = [DIRECT_DNS + '#Physical-direct']
+            dns['direct-nameserver'] = [f'{config.DIRECT_DNS}#{config.PHYSICAL_DIRECT}']
             dns['direct-nameserver-follow-policy'] = False
         return {'proxies': proxies, 'rules': self.rules(rows, interface), 'dns': dns}
 
@@ -116,11 +115,11 @@ class Policy:
             prefix = KINDS[row['kind']] + ',' + row['value'] + ','
             target = row['target']
             if target == 'DIRECT':
-                target = 'Physical-direct' if interface else 'REJECT'
+                target = config.PHYSICAL_DIRECT if interface else 'REJECT'
             result.append(prefix + target)
             if target != 'REJECT':
                 result.append(prefix + 'REJECT')
-        direct = 'Physical-direct' if interface else 'REJECT'
+        direct = config.PHYSICAL_DIRECT if interface else 'REJECT'
         result.extend(config.mainland_rules(direct))
         return result + self.base[-2:]
 

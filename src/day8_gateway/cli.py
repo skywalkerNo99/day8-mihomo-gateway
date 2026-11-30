@@ -76,6 +76,8 @@ def main():
     mon.add_argument('--json', action='store_true', help='Print one JSON object per sample')
     commands.add_parser('accept-node', help='Apply an authenticated node update from stdin')
     commands.add_parser('status')
+    route = commands.add_parser('routing', help='Show or change the global TCP routing mode')
+    route.add_argument('mode', nargs='?', choices=['day8', 'direct'])
     commands.add_parser('stop')
     verify = commands.add_parser('verify')
     verify.add_argument('--proxy', help='Explicit loopback HTTP/SOCKS proxy; macOS routing core defaults to port 17890')
@@ -115,7 +117,7 @@ def main():
             raise UserError('两次密码需一致且不能为空，原加密文件未变更。')
         vault.save(args.vault, payload, first)
         print('Vault password changed.')
-    elif args.command in ('monitor', 'accept-node', 'status', 'stop', 'verify'):
+    elif args.command in ('monitor', 'accept-node', 'status', 'stop', 'verify', 'routing'):
         root = ROOT
         managed = Path.home() / 'Library/Application Support/Day8Gateway'
         if sys.platform == 'darwin' and (managed / 'installation.json').exists() and not (ROOT / '.local/control.sock').exists():
@@ -135,8 +137,11 @@ def main():
                     def latency(name):
                         probe = nodes.get(name, {})
                         return str(probe['ms']) + ' ms' if probe.get('online') else 'unavailable'
-                    print(time.strftime('%H:%M:%S'), ' Day8:', latency(config.TRANSPORT),
-                          ' Day8 → 1024:', latency(config.EGRESS), ' active:', result.get('connections', '—'), flush=True)
+                    if result.get('routingMode') == 'direct':
+                        print(time.strftime('%H:%M:%S'), ' 全局直连 · active:', result['connections'], flush=True)
+                    else:
+                        print(time.strftime('%H:%M:%S'), ' Day8:', latency(config.TRANSPORT),
+                              ' Day8 → 1024:', latency(config.EGRESS), ' active:', result.get('connections', '—'), flush=True)
                 if args.once:
                     return 0 if result.get('ok') and all(n['online'] for n in result['nodes'].values()) else 1
                 time.sleep(30)
@@ -145,7 +150,11 @@ def main():
             result = runtime.control(root, 'apply-node', packet=packet)
             print('Applied and verified.' if result.get('ok') else 'Update failed; check gateway status.')
             return 0 if result.get('ok') else 1
-        result = runtime.control(root, args.command, **({'proxy': args.proxy} if args.command == 'verify' else {}))
+        if args.command == 'routing':
+            result = (runtime.control(root, 'set-routing-mode', mode=args.mode) if args.mode
+                      else runtime.control(root, 'routing-mode'))
+        else:
+            result = runtime.control(root, args.command, **({'proxy': args.proxy} if args.command == 'verify' else {}))
         print(json.dumps(result, indent=2))
         if not result.get('ok'):
             return 1

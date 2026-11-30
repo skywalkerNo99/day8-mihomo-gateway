@@ -7,6 +7,8 @@ import yaml
 
 TRANSPORT='Day8-native'
 EGRESS='Residual-egress'
+PHYSICAL_DIRECT = 'Physical-direct'
+DIRECT_DNS = 'https://223.5.5.5/dns-query'
 APPLE_IPS=['17.0.0.0/8','2403:300::/32','2620:149::/32','2a01:b740::/32']
 
 def validate(payload):
@@ -43,6 +45,19 @@ def mainland_provider():
 
 def mainland_rules(outbound):
     return [f'DOMAIN-SUFFIX,cn,{outbound}', f'RULE-SET,cn-networks,{outbound}']
+
+
+def direct_only(cfg, *, physical):
+    """Keep the TUN and UDP guards while bypassing both VPN hops and VPN DNS."""
+    proxies = [p for p in cfg['proxies'] if p['name'] == PHYSICAL_DIRECT]
+    outbound = (PHYSICAL_DIRECT if proxies else 'REJECT') if physical else 'DIRECT'
+    guard = cfg['rules'].index('NETWORK,UDP,REJECT')
+    rules = cfg['rules'][:guard + 1]
+    if outbound != 'REJECT':
+        rules.append(f'MATCH,{outbound}')
+    nameservers = [f'{DIRECT_DNS}#{outbound}' if outbound != 'REJECT' else 'rcode://server_failure']
+    dns = {**cfg['dns'], 'nameserver': nameservers, 'direct-nameserver': nameservers}
+    return {**cfg, 'proxies': proxies, 'rules': [*rules, 'MATCH,REJECT'], 'dns': dns}
 
 
 def bootstrap(payload):

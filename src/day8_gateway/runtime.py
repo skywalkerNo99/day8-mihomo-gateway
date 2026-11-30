@@ -14,7 +14,7 @@ from . import catalog, adapter, config, controller, domain_policy, lan_proxy, mo
 
 def control(root, command, **kwargs):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        timeouts = {'save-residual': 180, 'change-domain-rule': 60, 'verify-system-tun': 90, 'route-delays': 1500, 'verify': 160, 'apply-node': 160, 'health': 160}
+        timeouts = {'save-residual': 180, 'change-domain-rule': 60, 'verify-system-tun': 90, 'route-delays': 1500, 'verify': 160, 'apply-node': 160, 'health': 160, 'set-routing-mode': 240}
         sock.settimeout(60 if command == 'configure-lan-proxy' else timeouts.get(command, 5))
         sock.connect(str(Path(root) / '.local/control.sock'))
         sock.sendall(json.dumps({'command': command, **kwargs}).encode() + b'\n')
@@ -40,6 +40,15 @@ async def serve(payload, cfg, args, ready_fd=None):
     except BlockingIOError:
         lock.close()
         raise RuntimeError('A native supervisor is already running in this checkout.') from None
+    mode_path = local / 'routing-mode'
+    routing_mode = mode_path.read_text('ascii').strip() if mode_path.exists() else 'day8'
+    if routing_mode not in ('day8', 'direct'):
+        raise ValueError('Invalid saved routing mode.')
+    physical = getattr(args, 'uplink', None) is not None
+    probes = getattr(args, 'probes', None)
+    if probes is not None:
+        probes.paused = routing_mode == 'direct'
+    paused = {'ok': False, 'error': '当前为全局直连。恢复 Day8 分流后再执行此操作。'}
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -54,7 +63,7 @@ async def serve(payload, cfg, args, ready_fd=None):
         interface = await asyncio.to_thread(catalog.uplink_name)
         return policy.render(rows, interface)
 
-    if getattr(args, 'uplink', None) and cfg:
+    if physical:
         policy = domain_policy.Policy(cfg, local / 'domain-rules.enc', args.update_key)
         cfg.update(await rendered(policy.rows))
         journal = metrics.DomainJournal()
@@ -84,6 +93,9 @@ async def serve(payload, cfg, args, ready_fd=None):
 
     log_tasks = set()
 
+    def effective(settings, mode):
+        return config.direct_only(settings, physical=physical) if mode == 'direct' else settings
+
     async def spawn():
         nonlocal child
         directory = local / 'mihomo'
@@ -99,7 +111,7 @@ async def serve(payload, cfg, args, ready_fd=None):
             log_task = asyncio.create_task(log_connections(child.stdout))
             log_tasks.add(log_task)
             log_task.add_done_callback(log_tasks.discard)
-        child.stdin.write(json.dumps(cfg, ensure_ascii=False).encode())
+        child.stdin.write(json.dumps(effective(cfg, routing_mode), ensure_ascii=False).encode())
         await child.stdin.drain()
         child.stdin.close()
         await child.stdin.wait_closed()
@@ -134,7 +146,8 @@ async def serve(payload, cfg, args, ready_fd=None):
             restarts += 1
             await asyncio.sleep(1)
             try:
-                await spawn()
+                async with update_lock:
+                    await spawn()
             except (OSError, RuntimeError):
                 stop.set()
                 raise RuntimeError('Mihomo restart failed; unlock and start again.') from None
@@ -142,13 +155,43 @@ async def serve(payload, cfg, args, ready_fd=None):
     def endpoint():
         return f'http://127.0.0.1:{args.controller_port}', cfg['secret']
 
+    async def apply_config(settings):
+        await asyncio.to_thread(controller.apply, *endpoint(), effective(settings, routing_mode))
+
+    async def set_routing_mode(mode):
+        nonlocal routing_mode
+        if mode not in ('day8', 'direct'):
+            raise ValueError('Invalid routing mode.')
+        async with update_lock:
+            if mode == routing_mode:
+                return {'ok': True, 'routingMode': routing_mode}
+            if probes is not None and mode == 'direct':
+                await probes.pause(True)
+            try:
+                await asyncio.to_thread(controller.apply, *endpoint(), effective(cfg, mode))
+                # Drop sockets still using the previous routing policy.
+                await asyncio.to_thread(controller.request, *endpoint(), '/connections', method='DELETE')
+                node_updates.save(mode_path, mode + '\n')
+            except Exception:
+                try:
+                    await apply_config(cfg)
+                except Exception:
+                    stop.set()
+                if probes is not None:
+                    await probes.pause(routing_mode == 'direct')
+                raise
+            routing_mode = mode
+            if probes is not None and mode == 'day8':
+                await probes.pause(False)
+            return {'ok': True, 'routingMode': routing_mode}
+
     async def watch_direct_interface():
         while not stop.is_set():
             await asyncio.sleep(5)
             async with update_lock:
                 parts = await rendered(policy.rows)
                 if parts['proxies'] != cfg['proxies']:
-                    await asyncio.to_thread(controller.apply, *endpoint(), {**cfg, **parts})
+                    await apply_config({**cfg, **parts})
                     cfg.update(parts)
 
     async def apply_node(packet):
@@ -156,6 +199,8 @@ async def serve(payload, cfg, args, ready_fd=None):
         key = args.update_key
         candidate = node_updates.unseal(args.vault, key, payload, packet)
         async with update_lock:
+            if routing_mode == 'direct':
+                return paused
             url, secret = endpoint()
             live = await asyncio.to_thread(controller.request, url, secret, '/configs')
             rules = await asyncio.to_thread(controller.request, url, secret, '/rules')
@@ -191,6 +236,8 @@ async def serve(payload, cfg, args, ready_fd=None):
 
     async def save_residual(edit):
         async with update_lock:
+            if routing_mode == 'direct':
+                return paused
             try:
                 new = residual.candidate(payload, args.update_key, edit)
             except ValueError as exc:
@@ -231,9 +278,14 @@ async def serve(payload, cfg, args, ready_fd=None):
             if command == 'status':
                 result = {'ok': True, 'pid': os.getpid(), 'mode': 'standalone',
                           'adapter_port': args.adapter_port, 'mihomo_pid': child.pid if child else None,
-                          'mihomo_restarts': restarts, 'proxy_port': args.port, 'node_update_version': 2}
+                          'mihomo_restarts': restarts, 'proxy_port': args.port, 'node_update_version': 2,
+                          'routingMode': routing_mode}
                 if hasattr(args, 'update_key'):
                     result['route_token'] = catalog.token(args.update_key, current_node.config)
+            elif command == 'routing-mode':
+                result = {'ok': True, 'routingMode': routing_mode}
+            elif command == 'set-routing-mode':
+                result = await set_routing_mode(message['mode'])
             elif command == 'lan-proxy' and policy is not None:
                 result = lan_proxy.status(cfg)
             elif command == 'configure-lan-proxy' and policy is not None:
@@ -241,11 +293,11 @@ async def serve(payload, cfg, args, ready_fd=None):
                 parts = lan_proxy.fields(value)
                 async with update_lock:
                     try:
-                        await asyncio.to_thread(controller.apply, *endpoint(), {**cfg, **parts})
+                        await apply_config({**cfg, **parts})
                         lan_proxy.save(local / 'lan-proxy.json', value)
                     except Exception:
                         try:
-                            await asyncio.to_thread(controller.apply, *endpoint(), cfg)
+                            await apply_config(cfg)
                         except Exception:
                             stop.set()
                         raise
@@ -259,8 +311,9 @@ async def serve(payload, cfg, args, ready_fd=None):
                 result = args.probes.configure(message['minutes'])
             elif command == 'verify-system-tun' and hasattr(args, 'uplink'):
                 from . import tun_verify
-                result = await asyncio.to_thread(tun_verify.check, *endpoint(), payload['expected_exit_ip'],
-                                                 policy.ordinary_probe())
+                async with update_lock:
+                    result = paused if routing_mode == 'direct' else await asyncio.to_thread(
+                        tun_verify.check, *endpoint(), payload['expected_exit_ip'], policy.ordinary_probe())
             elif command in ('get-residual', 'save-residual'):
                 if policy is None:
                     result = {'ok': False, 'error': '请在 Mac 单 App 模式中编辑 residual。'}
@@ -282,18 +335,20 @@ async def serve(payload, cfg, args, ready_fd=None):
                         parts = await rendered(rows)
                         updated = {**cfg, **parts}
                         try:
-                            await asyncio.to_thread(controller.apply, *endpoint(), updated)
+                            await apply_config(updated)
                             policy.persist(rows)
                         except Exception:
                             try:
-                                await asyncio.to_thread(controller.apply, *endpoint(), cfg)
+                                await apply_config(cfg)
                             except Exception:
                                 stop.set()  # launchd reloads the last persisted policy.
                             raise
                         cfg.update(parts)
                         result = policy.snapshot()
             elif command == 'health':
-                result = await asyncio.to_thread(metrics.snapshot, *endpoint())
+                async with update_lock:
+                    result = await asyncio.to_thread(metrics.snapshot, *endpoint(), probe_routes=routing_mode == 'day8')
+                    result['routingMode'] = routing_mode
             elif command == 'apply-node' and hasattr(args, 'update_key'):
                 result = await apply_node(message['packet'])
             elif command == 'stop':
@@ -306,7 +361,9 @@ async def serve(payload, cfg, args, ready_fd=None):
                 # The local socket is 0600 and never exposes the unlocked profile.
                 if not proxy.startswith(('http://127.0.0.1:', 'socks5h://127.0.0.1:')):
                     raise ValueError('Verification proxy must be loopback.')
-                result = await asyncio.to_thread(verify.check, proxy, payload['expected_exit_ip'], 3)
+                async with update_lock:
+                    result = paused if routing_mode == 'direct' else await asyncio.to_thread(
+                        verify.check, proxy, payload['expected_exit_ip'], 3)
             else:
                 result = {'ok': False, 'error': 'Unknown local control command.'}
             writer.write(json.dumps(result).encode() + b'\n')

@@ -31,6 +31,7 @@ struct Reply: Decodable {
     var systemTunnel: String?
     var upload: Int?
     var download: Int?
+    var routingMode: String?
     var targets: [String]?
     var identities: [String: String]?
     var contexts: [String]?
@@ -81,6 +82,9 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
     @Published var checked: Date?
     @Published var busy = false
     @Published var checking = false
+    @Published var changingRouting = false
+    @Published var routingMode: String?
+    @Published var routingError = ""
     @Published var info = ""
     @Published var exitStatus = "尚未核验"
     @Published var containers = [String]()
@@ -165,6 +169,7 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
         checking = true
         defer { checking = false }
         snapshot = try? await runBridge(["health"])
+        if !changingRouting, let mode = snapshot?.routingMode { routingMode = mode }
         checked = Date()
         guard let nodes = snapshot?.nodes else { return }
         for name in ["Day8-native", "Residual-egress"] {
@@ -172,6 +177,22 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
             guard let probe = nodes[name] else { continue }
             samples.append(probe.ms)
             history[name] = Array(samples.suffix(20))
+        }
+    }
+
+    func setRoutingMode(_ mode: String) async {
+        guard !changingRouting else { return }
+        changingRouting = true
+        defer { changingRouting = false }
+        routingError = ""
+        if let reply = try? await runBridge(["set-routing-mode", mode]), reply.ok {
+            routingMode = reply.routingMode
+            exitStatus = "尚未核验"
+            snapshot = nil
+            checked = nil
+            history.removeAll()
+        } else {
+            routingError = "切换失败，请检查网关后台服务。"
         }
     }
 
@@ -396,7 +417,7 @@ private struct RouteMeasurements: View {
 }
 
 private struct Panel: View {
-    @StateObject private var model = Dashboard()
+    @ObservedObject var model: Dashboard
     @AppStorage("dockerContext") private var context = ""
     @State private var contexts = [String]()
     @State private var editingResidual = false
@@ -407,8 +428,13 @@ private struct Panel: View {
                 Image(systemName: "point.3.connected.trianglepath.dotted").foregroundStyle(.tint)
                 Text("Day8 Gateway").font(.title2.bold())
                 Spacer()
+                Menu(model.routingMode == "direct" ? "全局直连" : (model.routingMode == "day8" ? "Day8 分流" : "全局路由")) {
+                    Button("关闭 Day8，全部直连") { Task { await model.setRoutingMode("direct") } }
+                    Button("恢复 Day8 分流") { Task { await model.setRoutingMode("day8") } }
+                }.fixedSize().disabled(model.changingRouting)
                 if model.checking || model.busy { ProgressView().controlSize(.small) }
             }
+            if !model.routingError.isEmpty { Text(model.routingError).foregroundStyle(.red) }
             Picker("视图", selection: $tab) {
                 Text("线路监测").tag(0)
                 Text("Day8 线路").tag(3)
@@ -422,32 +448,40 @@ private struct Panel: View {
                     Label(device == "utun63" ? "整机 TUN 已接管 · " + device : "整机路由待检查 · " + device,
                           systemImage: device == "utun63" ? "network" : "exclamationmark.triangle")
                 }
-                ForEach([("Day8-native", "Day8", "第一跳 · Muon TCP"), ("Residual-egress", "residual", "第二跳 · 经 Day8 的住宅出口")], id: \.0) { name, title, subtitle in
-                    GroupBox {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) { Text(name == "Day8-native" ? "Day8 · " + (model.activeName ?? "线路未知") : title).font(.headline); Text(subtitle).foregroundStyle(.secondary) }
-                            Spacer()
-                            let probe = model.snapshot?.nodes?[name]
-                            HStack(alignment: .bottom, spacing: 2) {
-                                ForEach(Array((model.history[name] ?? []).enumerated()), id: \.offset) { item in
-                                    Rectangle().fill(item.element == nil ? Color.red : Color.teal)
-                                        .frame(width: 4, height: item.element.map { min(26, max(4, CGFloat($0) / 25)) } ?? 3)
-                                }
-                            }.accessibilityHidden(true)
-                            Circle().fill(probe.map { $0.online ? Color.green : Color.red } ?? Color.gray).frame(width: 8, height: 8)
-                            Text(probe?.ms.map { "\($0) ms" } ?? (probe == nil ? "未知" : "探测失败")).monospacedDigit()
-                        }.padding(6)
+                if model.routingMode == "direct" {
+                    Label("所有 TCP 使用本地出口，Day8 测速已暂停。", systemImage: "arrow.turn.up.right")
+                } else {
+                    ForEach([("Day8-native", "Day8", "第一跳 · Muon TCP"), ("Residual-egress", "residual", "第二跳 · 经 Day8 的住宅出口")], id: \.0) { name, title, subtitle in
+                        GroupBox {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) { Text(name == "Day8-native" ? "Day8 · " + (model.activeName ?? "线路未知") : title).font(.headline); Text(subtitle).foregroundStyle(.secondary) }
+                                Spacer()
+                                let probe = model.snapshot?.nodes?[name]
+                                HStack(alignment: .bottom, spacing: 2) {
+                                    ForEach(Array((model.history[name] ?? []).enumerated()), id: \.offset) { item in
+                                        Rectangle().fill(item.element == nil ? Color.red : Color.teal)
+                                            .frame(width: 4, height: item.element.map { min(26, max(4, CGFloat($0) / 25)) } ?? 3)
+                                    }
+                                }.accessibilityHidden(true)
+                                Circle().fill(probe.map { $0.online ? Color.green : Color.red } ?? Color.gray).frame(width: 8, height: 8)
+                                Text(probe?.ms.map { "\($0) ms" } ?? (probe == nil ? "未知" : "探测失败")).monospacedDigit()
+                            }.padding(6)
+                        }
                     }
+                    HStack { Text("ChatGPT 住宅出口 · 最近核验"); Spacer(); Text(model.exitStatus); Button("核验出口") { Task { await model.action(["verify"]) } }.disabled(model.busy) }
                 }
-                HStack { Text("ChatGPT 住宅出口 · 最近核验"); Spacer(); Text(model.exitStatus); Button("核验出口") { Task { await model.action(["verify"]) } }.disabled(model.busy) }
                 Divider()
                 HStack {
                     if let count = model.snapshot?.connections { Text("活跃连接  \(count)").monospacedDigit() }
                     Spacer()
                     if let date = model.checked { Text(date, style: .time).foregroundStyle(.secondary) }
-                    Button("立即测速") { Task { await model.refresh() } }.disabled(model.checking)
+                    if model.routingMode != "direct" {
+                        Button("立即测速") { Task { await model.refresh() } }.disabled(model.checking)
+                    }
                 }
-                if model.checked != nil && model.snapshot?.nodes == nil { Text("本次未能读取测速结果，可点「立即测速」重试。").foregroundStyle(.secondary) }
+                if model.routingMode != "direct" && model.checked != nil && model.snapshot?.nodes == nil {
+                    Text("本次未能读取测速结果，可点「立即测速」重试。").foregroundStyle(.secondary)
+                }
             } else if tab == 4 {
                 DomainRulesView()
             } else if tab == 5 {
@@ -518,6 +552,9 @@ private struct Panel: View {
             }
         }
         .task {
+            if let reply = try? await runBridge(["routing-mode"]), !model.changingRouting {
+                model.routingMode = reply.routingMode
+            }
             while !Task.isCancelled {
                 if tab == 0 { await model.refresh() }
                 if tab == 0 || tab == 3 { await model.readRoutes() }
@@ -528,14 +565,21 @@ private struct Panel: View {
 }
 @main struct Day8Console: App {
     @Environment(\.openWindow) private var openWindow
+    @StateObject private var model = Dashboard()
     var body: some Scene {
-        Window("Day8 Gateway", id: "gateway") { Panel() }
+        Window("Day8 Gateway", id: "gateway") { Panel(model: model) }
         MenuBarExtra("Day8 Gateway", systemImage: "network") {
             Button("打开管理窗口") {
                 openWindow(id: "gateway")
                 NSApp.activate(ignoringOtherApps: true)
             }
             Button("隐藏到后台") { NSApp.hide(nil) }
+            Divider()
+            Button("关闭 Day8，全部直连") { Task { await model.setRoutingMode("direct") } }
+                .disabled(model.changingRouting)
+            Button("恢复 Day8 分流") { Task { await model.setRoutingMode("day8") } }
+                .disabled(model.changingRouting)
+            if !model.routingError.isEmpty { Text(model.routingError) }
             Divider()
             Button("退出管理界面（网关继续运行）") { NSApp.terminate(nil) }
         }

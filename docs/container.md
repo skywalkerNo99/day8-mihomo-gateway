@@ -70,6 +70,16 @@ docker compose exec -T day8-gateway python3 gateway verify
 
 ## 双节点监测与连接输出
 
+额度耗尽时，可在已升级的网关容器内切换全局 TCP 直连，切换会断开现有网关连接。DNS 改用直连，公网 UDP 继续拒绝。路由模式保存在 `.local` 状态卷，容器重启后继续生效。
+
+```sh
+docker compose -f compose.tun.yaml exec -T proxy python3 gateway routing
+docker compose -f compose.tun.yaml exec -T proxy python3 gateway routing direct
+docker compose -f compose.tun.yaml exec -T proxy python3 gateway routing day8
+```
+
+显式应用代理部署使用 `docker compose exec -T day8-gateway` 作为命令前缀。
+
 ```sh
 docker compose exec -T day8-gateway python3 gateway monitor
 docker compose exec -T day8-gateway python3 gateway monitor --once --json

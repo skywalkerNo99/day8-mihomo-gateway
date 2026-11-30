@@ -51,6 +51,22 @@ class ScheduleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         probe.assert_awaited_once()
 
+    async def test_pause_cancels_active_probe_and_blocks_manual_probes(self):
+        started = asyncio.Event()
+
+        async def sample(entries):
+            started.set()
+            await asyncio.Future()
+
+        with patch.object(catalog, 'probe_routes', side_effect=sample) as probe:
+            manual = asyncio.create_task(self.schedule.measure('manual'))
+            await asyncio.wait_for(started.wait(), 2)
+            await self.schedule.pause(True)
+            self.assertFalse((await manual)['ok'])
+            self.assertFalse((await self.schedule.measure('manual'))['ok'])
+            self.assertFalse(self.schedule.status()['running'])
+            probe.assert_awaited_once()
+
     async def test_disabled_and_overdue(self):
         probe = self.enterContext(patch.object(catalog, 'probe_routes', new=AsyncMock(return_value={'A': -1})))
         self.schedule.configure(0)
