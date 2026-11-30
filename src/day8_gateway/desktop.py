@@ -51,6 +51,10 @@ def send_packet(context, target, packet):
 
 def main(args):
     action, *params = args
+    if action == 'routing-mode':
+        return runtime.control(ROOT, action)
+    if action == 'set-routing-mode':
+        return runtime.control(ROOT, action, mode=params[0])
     if action == 'lan-proxy':
         return runtime.control(ROOT, action)
     if action in ('enable-lan-proxy', 'disable-lan-proxy'):

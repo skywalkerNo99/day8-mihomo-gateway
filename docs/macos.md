@@ -54,6 +54,16 @@ launchctl print "gui/$(id -u)/io.day8gateway.macos"
 
 ## 故障恢复
 
+Day8 失效或额度耗尽时，从菜单栏或管理窗口右上角选择「关闭 Day8，全部直连」。系统 TUN 继续接管，TCP（含住宅规则与局域网代理客户端）和用户分流核心的 DNS 使用物理上联网卡。已打开的网关连接会断开，应用重连后使用本地出口。公网 UDP 继续拒绝，Day8 测速暂停。该设置在登录和服务重启后保留，可随时选择「恢复 Day8 分流」。
+
+```sh
+./gateway routing
+./gateway routing direct
+./gateway routing day8
+```
+
+已安装的网关需更新登录服务与管理 App 才有该开关。若后台服务不可用，用下面的回退命令恢复系统网络。
+
 ```sh
 ./gateway macos rollback
 ```

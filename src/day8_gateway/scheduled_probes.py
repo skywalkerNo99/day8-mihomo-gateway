@@ -24,6 +24,7 @@ class ProbeSchedule:
         self.last = self._read(self.results)
         self.wakeup = asyncio.Event()
         self.task = None
+        self.paused = False
         self.retry_after = 0
         self.failed = False
 
@@ -85,10 +86,26 @@ class ProbeSchedule:
             self.wakeup.set()
 
     async def measure(self, origin):
+        if self.paused:
+            return {**self.status(), 'ok': False, 'error': '全局直连期间暂停 Day8 测速。'}
         if self.task is None:
             self.task = asyncio.create_task(self._sample(origin))
-        ok = await asyncio.shield(self.task)
+        try:
+            ok = await asyncio.shield(self.task)
+        except asyncio.CancelledError:
+            if not self.paused or asyncio.current_task().cancelling():
+                raise
+            ok = False
         return {**self.status(), 'ok': ok}
+
+    async def pause(self, paused):
+        self.paused = paused
+        self.wakeup.set()
+        if paused and self.task is not None:
+            task = self.task
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.task = None
 
     async def run(self):
         try:
@@ -100,11 +117,11 @@ class ProbeSchedule:
                 if last > now:
                     last = 0
                 due = max(last + self.minutes * 60, self.retry_after)
-                if self.minutes and now >= due:
+                if not self.paused and self.minutes and now >= due:
                     await self.measure('scheduled')
                     continue
                 # Recheck wall time after sleep/wake and detect a changed catalog.
-                delay = min(30, max(1, due - now)) if self.minutes else 30
+                delay = min(30, max(1, due - now)) if self.minutes and not self.paused else 30
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.wakeup.wait(), delay)
         finally:

@@ -1,10 +1,31 @@
 import unittest
 from unittest.mock import patch, Mock
-from day8_gateway import cli, config, linux_tun
+from day8_gateway import cli, config, linux_tun, single_app
 from test_vault_config import fixture
 
 
 class LinuxContainerTunTests(unittest.TestCase):
+    def test_direct_mode_retains_tun_udp_guard_and_replaces_vpn_dns(self):
+        cfg = config.native(fixture(), port=7890, tun=True)
+        linux_tun.configure(cfg)
+        direct = config.direct_only(cfg, physical=False)
+        self.assertEqual(direct['rules'][-3:], ['NETWORK,UDP,REJECT', 'MATCH,DIRECT', 'MATCH,REJECT'])
+        self.assertIn('IP-CIDR,10.0.0.0/8,DIRECT,no-resolve', direct['rules'])
+        self.assertEqual(direct['dns']['listen'], '127.0.0.1:1053')
+        self.assertNotIn('Day8-native', str(direct['dns']))
+        self.assertEqual(cfg['rules'][-2], 'MATCH,Day8-native')
+
+    def test_mac_direct_mode_requires_a_physical_interface(self):
+        cfg = single_app.routing(fixture(), bytes(32), 17899)
+        blocked = config.direct_only(cfg, physical=True)
+        self.assertEqual(blocked['rules'], ['NETWORK,UDP,REJECT', 'MATCH,REJECT'])
+        self.assertEqual(blocked['dns']['nameserver'], ['rcode://server_failure'])
+        cfg['proxies'].append({'name': 'Physical-direct', 'interface-name': 'en0'})
+        direct = config.direct_only(cfg, physical=True)
+        self.assertIn('MATCH,Physical-direct', direct['rules'])
+        self.assertTrue(direct['dns']['nameserver'][0].endswith('#Physical-direct'))
+        self.assertEqual(direct['listeners'], cfg['listeners'])
+
     def test_container_entrypoint_unlocks_and_starts_the_complete_tun_stack(self):
         with patch.object(cli.sys, 'argv', ['gateway', 'run-container-tun']), \
              patch.object(cli.os, 'geteuid', return_value=0), \

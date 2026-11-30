@@ -70,11 +70,29 @@ docker compose exec -T day8-gateway python3 gateway verify
 
 ## 双节点监测与连接输出
 
+额度耗尽时，可在已升级的网关容器内切换全局 TCP 直连，切换会断开现有网关连接。DNS 改用直连，公网 UDP 继续拒绝。路由模式保存在 `.local` 状态卷，容器重启后继续生效。
+
+```sh
+docker compose -f compose.tun.yaml exec -T proxy python3 gateway routing
+docker compose -f compose.tun.yaml exec -T proxy python3 gateway routing direct
+docker compose -f compose.tun.yaml exec -T proxy python3 gateway routing day8
+```
+
+显式应用代理部署使用 `docker compose exec -T day8-gateway` 作为命令前缀。
+
 ```sh
 docker compose exec -T day8-gateway python3 gateway monitor
 docker compose exec -T day8-gateway python3 gateway monitor --once --json
 docker compose logs -f --tail 30 day8-gateway
 ```
+
+网关自动统计经本机 Muon 适配器传送的上下行有效载荷，含住宅路径。不计 TCP/IP、Muon 帧开销或其它设备，数值可能与 Day8 计费不同。另每秒从本地 mihomo 采样活跃连接，按入口或来源 IP、可识别进程、目标和路由显示消耗最多的 25 组。短连接及关闭前的尾部可能漏采，排名用于归因。共享 TUN 命名空间、隐藏进程的容器或跨进程转发只能归到已识别入口。
+
+```sh
+docker compose -f compose.tun.yaml exec -T proxy python3 gateway traffic --hours 24
+```
+
+数据按小时保存在 `.local/traffic.sqlite3`，保留最近 31 天，重启后可查。数据库只供本机控制命令读取，包含来源和访问目标，请勿提交或上传。macOS 可用 `./gateway traffic --hours 24`。命令中的 `transport` 是适配器统计总量，`top` 是 mihomo 采样归因，两者不可相加。
 
 monitor 每 30 秒分别对 Day8 第一跳和 Day8 → 1024 住宅出站发起 HTTPS 探测。单次模式在任一路径探测失败时返回非零退出码。连接输出来自实际 mihomo 核心，每条使用东八区 `UTC+08:00` 日期、时间和毫秒，例如 `2026-11-09T12:00:00.123+08:00 [TCP] chatgpt.com:443 via Residual-egress`。业务域名可能出现在日志中，上游节点的引导连接记录会被过滤。通过实际目标服务验证住宅出口使用 `python3 gateway verify`。
 
