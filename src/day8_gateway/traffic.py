@@ -62,7 +62,8 @@ class Ledger:
             address = ip_label(meta.get('destinationIP'))
             destination = (host if LABEL.fullmatch(host) else address) or '(unknown)'
             if destination in hidden:
-                destination = '(upstream)'
+                # Mihomo can track the residential request and its internal Day8 dial.
+                continue
             source = ip_label(meta.get('sourceIP')) or '(unknown)'
             if meta.get('inboundName') == 'system-tun':
                 source = 'mac-tun'
@@ -98,7 +99,7 @@ class Ledger:
         first_hour = now // 3600 - hours + 1
         totals = self.db.execute("""
             SELECT route = 'transport', SUM(upload), SUM(download)
-            FROM usage WHERE hour >= ? GROUP BY route = 'transport'
+            FROM usage WHERE hour >= ? AND destination != '(upstream)' GROUP BY route = 'transport'
         """, (first_hour,))
         usage = {('transport' if exact else 'sampled'): {'upload': up, 'download': down}
                  for exact, up, down in totals}
@@ -106,7 +107,7 @@ class Ledger:
             usage.setdefault(kind, {'upload': 0, 'download': 0})
         top = self.db.execute("""
             SELECT route, source, process, destination, SUM(upload), SUM(download)
-            FROM usage WHERE hour >= ? AND route != 'transport'
+            FROM usage WHERE hour >= ? AND route != 'transport' AND destination != '(upstream)'
             GROUP BY route, source, process, destination
             ORDER BY SUM(upload) + SUM(download) DESC LIMIT 25
         """, (first_hour,))

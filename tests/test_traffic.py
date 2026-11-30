@@ -35,14 +35,21 @@ class TrafficTests(unittest.TestCase):
             self.assertEqual(reopened.report(1, now + 3)['top'], report['top'])
             reopened.close()
 
-    def test_redacts_upstreams_and_falls_back_to_ingress_label(self):
+    def test_internal_dial_does_not_count_twice_and_reports_ingress_label(self):
         with TemporaryDirectory() as temp:
             ledger = traffic.Ledger(Path(temp) / 'usage.db')
-            ledger.sample([{'id': 'other', 'chains': ['Day8-native'], 'upload': 10,
-                            'metadata': {'host': 'sensitive.example', 'inboundName': 'system-tun',
-                                         'sourceIP': '127.0.0.1'}}], {'sensitive.example'}, int(time.time()))
-            row = ledger.report(1)['top'][0]
-            self.assertEqual(row['destination'], '(upstream)')
+            now = int(time.time())
+            ledger.record(now, 'Day8-native', '', '', '(upstream)', 11, 0)
+            ledger.sample([
+                {'id': 'outer', 'chains': ['Day8-native'], 'upload': 10,
+                 'metadata': {'destinationIP': '192.0.2.7'}},
+                {'id': 'request', 'chains': ['Residual-egress'], 'upload': 9,
+                 'metadata': {'host': 'test.example', 'inboundName': 'system-tun', 'sourceIP': '127.0.0.1'}},
+            ], {'192.0.2.7'}, now)
+            report = ledger.report(1, now)
+            self.assertEqual(report['sampled'], {'upload': 9, 'download': 0})
+            row, = report['top']
+            self.assertEqual(row['destination'], 'test.example')
             self.assertEqual(row['source'], 'mac-tun')
             ledger.close()
 

@@ -86,7 +86,7 @@ docker compose exec -T day8-gateway python3 gateway monitor --once --json
 docker compose logs -f --tail 30 day8-gateway
 ```
 
-网关自动统计经本机 Muon 适配器传送的上下行有效载荷，含住宅路径。不计 TCP/IP、Muon 帧开销或其它设备，数值可能与 Day8 计费不同。另每秒从本地 mihomo 采样活跃连接，按入口或来源 IP、可识别进程、目标和路由显示消耗最多的 25 组。短连接及关闭前的尾部可能漏采，排名用于归因。共享 TUN 命名空间、隐藏进程的容器或跨进程转发只能归到已识别入口。
+网关自动统计经本机 Muon 适配器传送的上下行有效载荷，含住宅路径。不计 TCP/IP、Muon 帧开销或其它设备，数值可能与 Day8 计费不同。另每秒从本地 mihomo 采样活跃连接，排除住宅节点等上游的内部拨号，按入口或来源 IP、可识别进程、目标和路由显示消耗最多的 25 组。短连接及关闭前的尾部可能漏采，排名用于归因。共享 TUN 命名空间、隐藏进程的容器或跨进程转发只能归到已识别入口。
 
 ```sh
 docker compose -f compose.tun.yaml exec -T proxy python3 gateway traffic --hours 24
