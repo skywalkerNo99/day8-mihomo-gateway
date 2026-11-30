@@ -4,12 +4,14 @@ import contextlib
 import fcntl
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import signal
 import socket
+import sqlite3
 
-from . import catalog, adapter, config, controller, domain_policy, lan_proxy, monitor as metrics, node_updates, residual, verify
+from . import catalog, adapter, config, controller, domain_policy, lan_proxy, monitor as metrics, node_updates, residual, traffic, verify
 
 
 def control(root, command, **kwargs):
@@ -68,16 +70,22 @@ async def serve(payload, cfg, args, ready_fd=None):
         cfg.update(await rendered(policy.rows))
         journal = metrics.DomainJournal()
 
+    ledger = None
+    try:
+        ledger = traffic.Ledger(local / 'traffic.sqlite3')
+    except (OSError, sqlite3.Error):
+        logging.warning('Local traffic accounting could not start.')
     current_node = make_node(payload['day8'])
     task = asyncio.create_task(adapter.serve(payload['day8'], stop, port=args.adapter_port, ready=ready,
-                                              current=lambda: current_node))
+                                              current=lambda: current_node,
+                                              usage=ledger.transferred if ledger else None))
     update_lock = asyncio.Lock()
     child = None
     listener = None
-    monitor = uplink_monitor = None
+    monitor = uplink_monitor = usage_monitor = None
     socket_path = local / 'control.sock'
     restarts = 0
-    hidden_upstreams = {payload['day8']['server'], payload['residual']['server']}
+    hidden_upstreams = {payload['day8']['server'], payload['residual']['server'], payload['expected_exit_ip']}
 
     async def log_connections(stream):
         while line := await stream.readline():
@@ -269,6 +277,7 @@ async def serve(payload, cfg, args, ready_fd=None):
             policy.proxies = nodes
             cfg.update(updated)
             payload.update(residual.settings(new))
+            hidden_upstreams.update((payload['residual']['server'], payload['expected_exit_ip']))
             return {'ok': True}
 
     async def connection(reader, writer):
@@ -284,6 +293,9 @@ async def serve(payload, cfg, args, ready_fd=None):
                     result['route_token'] = catalog.token(args.update_key, current_node.config)
             elif command == 'routing-mode':
                 result = {'ok': True, 'routingMode': routing_mode}
+            elif command == 'traffic':
+                result = (ledger.report(message.get('hours', 24)) if ledger else
+                          {'ok': False, 'error': 'Local traffic accounting is unavailable.'})
             elif command == 'set-routing-mode':
                 result = await set_routing_mode(message['mode'])
             elif command == 'lan-proxy' and policy is not None:
@@ -389,6 +401,8 @@ async def serve(payload, cfg, args, ready_fd=None):
         if cfg is not None:
             await spawn()
             monitor = asyncio.create_task(watch())
+            if ledger is not None:
+                usage_monitor = asyncio.create_task(ledger.run(*endpoint(), hidden_upstreams))
         if policy is not None:
             uplink_monitor = asyncio.create_task(watch_direct_interface())
         if socket_path.exists():
@@ -415,6 +429,9 @@ async def serve(payload, cfg, args, ready_fd=None):
         if uplink_monitor:
             uplink_monitor.cancel()
             await asyncio.gather(uplink_monitor, return_exceptions=True)
+        if usage_monitor:
+            usage_monitor.cancel()
+            await asyncio.gather(usage_monitor, return_exceptions=True)
         if listener:
             listener.close()
             await listener.wait_closed()
@@ -431,6 +448,9 @@ async def serve(payload, cfg, args, ready_fd=None):
             monitor.cancel()
             await asyncio.gather(monitor, return_exceptions=True)
         await asyncio.gather(task, return_exceptions=True)
+        if ledger is not None:
+            with contextlib.suppress(sqlite3.Error):
+                ledger.close()
         lock.close()
 
 

@@ -139,7 +139,7 @@ async def socks_address(reader, atyp):
     return host, struct.unpack("!H", await reader.readexactly(2))[0]
 
 
-async def handle(reader, writer, muon):
+async def handle(reader, writer, muon, usage=None):
     stream = None
     replied = False
     tasks = []
@@ -167,10 +167,14 @@ async def handle(reader, writer, muon):
         async def upload():
             while data := await reader.read(65535):
                 await stream.send(data)
+                if usage is not None:
+                    usage(len(data), 0)
 
         async def download():
             while True:
                 data = await stream.receive()
+                if usage is not None:
+                    usage(0, len(data))
                 writer.write(data)
                 await writer.drain()
 
@@ -200,7 +204,7 @@ async def handle(reader, writer, muon):
             await writer.wait_closed()
 
 
-async def serve(config, stopping, host="127.0.0.1", port=17889, ready=None, current=None):
+async def serve(config, stopping, host="127.0.0.1", port=17889, ready=None, current=None, usage=None):
     """Serve native SOCKS5; the owner retains decrypted config only in memory."""
     muon = Muon(config)
     tasks = set()
@@ -208,7 +212,7 @@ async def serve(config, stopping, host="127.0.0.1", port=17889, ready=None, curr
 
     def connected(reader, writer):
         clients.add(writer)
-        task = asyncio.create_task(handle(reader, writer, current() if current else muon))
+        task = asyncio.create_task(handle(reader, writer, current() if current else muon, usage))
         tasks.add(task)
         def finished(done):
             tasks.discard(done)

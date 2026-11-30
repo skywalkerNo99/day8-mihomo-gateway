@@ -60,6 +60,7 @@ class RoutingModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await call('routing-mode'))['routingMode'], 'day8')
                 self.assertTrue((await call('set-routing-mode', mode='direct'))['ok'])
                 self.assertEqual((await call('health'))['nodes'], {})
+                self.assertEqual((await call('traffic'))['transport'], {'upload': 0, 'download': 0})
                 self.assertFalse((await call('verify'))['ok'])
                 reader, writer = await asyncio.open_connection('127.0.0.1', mixed)
                 try:

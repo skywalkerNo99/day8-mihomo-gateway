@@ -10,7 +10,7 @@ import subprocess
 import time
 import yaml
 
-from . import config, container_key, linux_tun, node_updates, runtime, vault
+from . import config, container_key, linux_tun, node_updates, runtime, traffic, vault
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -78,6 +78,8 @@ def main():
     commands.add_parser('status')
     route = commands.add_parser('routing', help='Show or change the global TCP routing mode')
     route.add_argument('mode', nargs='?', choices=['day8', 'direct'])
+    usage = commands.add_parser('traffic', help='Show local Day8 byte totals and top sampled destinations')
+    usage.add_argument('--hours', type=int, default=24, metavar=f'1..{traffic.HOURS}')
     commands.add_parser('stop')
     verify = commands.add_parser('verify')
     verify.add_argument('--proxy', help='Explicit loopback HTTP/SOCKS proxy; macOS routing core defaults to port 17890')
@@ -117,7 +119,7 @@ def main():
             raise UserError('两次密码需一致且不能为空，原加密文件未变更。')
         vault.save(args.vault, payload, first)
         print('Vault password changed.')
-    elif args.command in ('monitor', 'accept-node', 'status', 'stop', 'verify', 'routing'):
+    elif args.command in ('monitor', 'accept-node', 'status', 'stop', 'verify', 'routing', 'traffic'):
         root = ROOT
         managed = Path.home() / 'Library/Application Support/Day8Gateway'
         if sys.platform == 'darwin' and (managed / 'installation.json').exists() and not (ROOT / '.local/control.sock').exists():
@@ -153,6 +155,8 @@ def main():
         if args.command == 'routing':
             result = (runtime.control(root, 'set-routing-mode', mode=args.mode) if args.mode
                       else runtime.control(root, 'routing-mode'))
+        elif args.command == 'traffic':
+            result = runtime.control(root, 'traffic', hours=args.hours)
         else:
             result = runtime.control(root, args.command, **({'proxy': args.proxy} if args.command == 'verify' else {}))
         print(json.dumps(result, indent=2))
