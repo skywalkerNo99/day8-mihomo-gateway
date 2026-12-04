@@ -72,8 +72,8 @@ class Policy:
             if any(i != idx and (r['kind'], r['value']) == (item['kind'], item['value']) for i, r in enumerate(rows)):
                 raise ValueError('相同的匹配规则已存在')
             if idx < 0:
-                if len(rows) >= 500:
-                    raise ValueError('最多支持 500 条自定义规则')
+                if len(rows) >= 1000:
+                    raise ValueError('最多支持 1000 条自定义规则')
                 rows.append(item)
             else:
                 rows[idx] = item
