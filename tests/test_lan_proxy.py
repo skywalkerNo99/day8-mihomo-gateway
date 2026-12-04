@@ -11,6 +11,32 @@ from test_vault_config import fixture
 
 
 class LanProxyTests(unittest.TestCase):
+    def test_monitor_counts_inbound_sockets_by_lan_peer(self):
+        listing = """p123
+n*:17890
+n192.168.20.2:17890->192.168.20.8:50000
+n[::ffff:192.168.20.2]:17890->[::ffff:192.168.20.8]:50001
+n192.168.20.2:50001->192.168.20.9:17890
+n192.168.20.2:17890->192.168.20.2:50002
+n127.0.0.1:17890->127.0.0.1:50123
+n192.168.20.2:17890->10.1.2.3:50005
+n192.168.20.2:17890->192.168.20.7:50003"""
+        status = {'ok': True, 'enabled': True, 'port': 17890,
+                  'allowedNetworks': ['127.0.0.0/8', '192.168.20.0/24']}
+        with (patch.object(desktop.runtime, 'control', side_effect=lambda *args: status.copy()),
+              patch('subprocess.check_output', return_value=listing) as lsof):
+            reply = desktop.main(['lan-monitor'])
+            self.assertEqual(reply['clients'], [{'ip': '192.168.20.7', 'connections': 1},
+                                                {'ip': '192.168.20.8', 'connections': 2}])
+            lsof.return_value = 'p123\nn*:17890'
+            self.assertEqual(desktop.main(['lan-monitor'])['clients'], [])
+            lsof.return_value = ''
+            self.assertIsNone(desktop.main(['lan-monitor'])['clients'])
+            lsof.reset_mock()
+            status['enabled'] = False
+            self.assertTrue(desktop.main(['lan-monitor'])['ok'])
+            lsof.assert_not_called()
+
     def test_rejects_public_broad_and_invalid_networks(self):
         for value in ('0.0.0.0/0', '10.0.0.0/8', '192.0.2.0/24', '127.0.0.0/8',
                       '::1/128', '192.168.1.3/24', 'not-a-network', True):

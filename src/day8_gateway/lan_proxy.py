@@ -2,6 +2,8 @@
 import ipaddress
 import json
 import os
+import subprocess
+from collections import Counter
 
 PRIVATE = tuple(ipaddress.ip_network(value) for value in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'))
 
@@ -49,3 +51,35 @@ def save(path, value):
 def status(cfg):
     return {'ok': True, 'enabled': cfg['allow-lan'], 'port': cfg['mixed-port'],
             'allowedNetworks': cfg.get('lan-allowed-ips', ['127.0.0.0/8'])}
+
+
+def clients(port, networks):
+    """Count established peers on the mixed listener. None means inspection failed."""
+    try:
+        listing = subprocess.check_output(
+            ['/usr/sbin/lsof', '-nP', '-a', '-c', 'mihomo', f'-iTCP:{port}',
+             '-sTCP:LISTEN,ESTABLISHED', '-Fn'], text=True, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sockets = [line[1:] for line in listing.splitlines() if line.startswith('n')]
+    if f'*:{port}' not in sockets and f'0.0.0.0:{port}' not in sockets:
+        return None
+    allowed = [ipaddress.ip_network(value) for value in networks]
+    counts = Counter()
+    for entry in sockets:
+        local, arrow, peer = entry.partition('->')
+        address, _, local_port = local.rpartition(':')
+        if not arrow or local_port != str(port):
+            continue
+        try:
+            source = ipaddress.ip_address(peer.rpartition(':')[0].strip('[]'))
+            target = ipaddress.ip_address(address.strip('[]'))
+        except ValueError:
+            continue
+        if isinstance(source, ipaddress.IPv6Address):
+            source = source.ipv4_mapped
+        if isinstance(target, ipaddress.IPv6Address):
+            target = target.ipv4_mapped
+        if source and source != target and not source.is_loopback and any(source in subnet for subnet in allowed):
+            counts[source] += 1
+    return [{'ip': str(ip), 'connections': counts[ip]} for ip in sorted(counts)]

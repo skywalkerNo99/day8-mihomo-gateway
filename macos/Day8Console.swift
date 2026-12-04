@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 private let support = FileManager.default.homeDirectoryForCurrentUser
@@ -32,6 +33,15 @@ struct Reply: Decodable {
     var upload: Int?
     var download: Int?
     var routingMode: String?
+    var enabled: Bool?
+    var port: Int?
+    var allowedNetworks: [String]?
+    struct LANClient: Decodable, Identifiable {
+        let ip: String
+        let connections: Int
+        var id: String { ip }
+    }
+    var clients: [LANClient]?
     var targets: [String]?
     var identities: [String: String]?
     var contexts: [String]?
@@ -416,6 +426,106 @@ private struct RouteMeasurements: View {
     }
 }
 
+private struct LANProxyView: View {
+    @State private var endpoints = [String]()
+    @State private var status = "正在读取…"
+    @State private var clients: [Reply.LANClient]?
+
+    private func readEndpoints() async {
+        guard let reply = try? await runBridge(["lan-monitor"]), reply.ok,
+              let enabled = reply.enabled, let port = reply.port, let networks = reply.allowedNetworks else {
+            endpoints = []
+            clients = nil
+            status = "无法读取代理状态"
+            return
+        }
+        let addresses = enabled ? Self.addresses(in: networks) : []
+        endpoints = addresses.map { "\($0):\(port)" }
+        clients = reply.clients?.filter { !addresses.contains($0.ip) }
+        status = enabled ? "当前网络没有符合接入网段的 IPv4 地址" : "局域网代理已关闭"
+    }
+
+    private static func addresses(in networks: [String]) -> [String] {
+        let subnets = networks.compactMap { value -> (UInt32, UInt32)? in
+            let parts = value.split(separator: "/")
+            var network = in_addr()
+            guard parts.count == 2, let prefix = Int(parts[1]), (0...32).contains(prefix),
+                  inet_pton(AF_INET, String(parts[0]), &network) == 1 else { return nil }
+            let mask = UInt32.max << (32 - prefix)
+            return (UInt32(bigEndian: network.s_addr) & mask, mask)
+        }
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0, let first else { return [] }
+        defer { freeifaddrs(first) }
+        var result = Set<String>()
+        for node in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            let interface = node.pointee
+            let flags = Int32(bitPattern: interface.ifa_flags)
+            guard flags & (IFF_UP | IFF_RUNNING) == (IFF_UP | IFF_RUNNING),
+                  flags & (IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
+                  let address = interface.ifa_addr, address.pointee.sa_family == AF_INET else { continue }
+            var ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            let number = UInt32(bigEndian: ip.s_addr)
+            guard number >> 24 != 127, subnets.contains(where: { number & $0.1 == $0.0 }) else { continue }
+            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            if inet_ntop(AF_INET, &ip, &buffer, socklen_t(buffer.count)) != nil {
+                result.insert(String(cString: buffer))
+            }
+        }
+        return result.sorted()
+    }
+
+    var body: some View {
+        GroupBox {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("局域网接入").font(.headline)
+                if endpoints.isEmpty {
+                    Text(status).foregroundStyle(.secondary)
+                } else {
+                    ForEach(endpoints, id: \.self) { endpoint in
+                        HStack {
+                            Text(endpoint).font(.body.monospaced()).textSelection(.enabled)
+                            Text("HTTP / SOCKS5").foregroundStyle(.secondary)
+                            Spacer()
+                            Button("复制地址") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(endpoint, forType: .string)
+                            }
+                            .accessibilityLabel("复制地址 \(endpoint)")
+                        }
+                    }
+                    Divider()
+                    if let clients {
+                        if clients.isEmpty {
+                            Text("当前无活跃客户端").foregroundStyle(.secondary)
+                        } else {
+                            Text("活跃客户端（\(clients.count)）").font(.subheadline.bold())
+                            ScrollView {
+                                LazyVStack(spacing: 0) {
+                                    ForEach(clients) { client in
+                                        HStack {
+                                            Text(client.ip).font(.body.monospaced()).textSelection(.enabled)
+                                            Spacer()
+                                            Text("\(client.connections) 个 TCP 连接").monospacedDigit()
+                                        }.frame(height: 24)
+                                    }
+                                }
+                            }.frame(height: CGFloat(min(clients.count, 4)) * 24)
+                        }
+                    } else {
+                        Text("暂时无法读取客户端连接").foregroundStyle(.secondary)
+                    }
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(6)
+        }.task {
+            while !Task.isCancelled {
+                await readEndpoints()
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            }
+        }
+    }
+}
+
 private struct Panel: View {
     @ObservedObject var model: Dashboard
     @AppStorage("dockerContext") private var context = ""
@@ -444,6 +554,7 @@ private struct Panel: View {
                 Text("Linux 容器").tag(2)
             }.pickerStyle(.segmented).labelsHidden()
             if tab == 0 {
+                LANProxyView()
                 if let device = model.snapshot?.systemTunnel {
                     Label(device == "utun63" ? "整机 TUN 已接管 · " + device : "整机路由待检查 · " + device,
                           systemImage: device == "utun63" ? "network" : "exclamationmark.triangle")

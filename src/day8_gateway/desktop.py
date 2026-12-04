@@ -55,8 +55,12 @@ def main(args):
         return runtime.control(ROOT, action)
     if action == 'set-routing-mode':
         return runtime.control(ROOT, action, mode=params[0])
-    if action == 'lan-proxy':
-        return runtime.control(ROOT, action)
+    if action in ('lan-proxy', 'lan-monitor'):
+        result = runtime.control(ROOT, 'lan-proxy')
+        if action == 'lan-monitor' and result.get('enabled'):
+            from . import lan_proxy
+            result['clients'] = lan_proxy.clients(result['port'], result['allowedNetworks'])
+        return result
     if action in ('enable-lan-proxy', 'disable-lan-proxy'):
         from . import lan_proxy
         value = lan_proxy.network(params[0]) if action == 'enable-lan-proxy' else None
