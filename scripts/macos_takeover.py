@@ -353,6 +353,7 @@ if __name__ == '__main__':
                   'Transparent TUN route or fixed residential exit check failed.',
                   'Authenticated local handoff or residential exit verification failed.',
                   'Capture service did not take the default route.', 'Login agent startup failed.',
+                  'ClashX is still active or set to open at login.',
                   'Previous ClashX route failed to restore.') else 'Migration stage failed.', file=sys.stderr)
         else:
             print('Migration operation incomplete (' + type(exc).__name__ + ').', file=sys.stderr)

@@ -17,6 +17,16 @@ def interface(address):
     return match.group(1) if match else ''
 
 
+def connection_matches(connection, host, target, previous):
+    metadata = connection['metadata']
+    # Preserving the application's IP leaves host empty; domain rules then use
+    # sniffHost. Prefer it just as Mihomo's RuleHost does.
+    rule_host = metadata.get('sniffHost') or metadata.get('host') or ''
+    return (connection['id'] not in previous and rule_host.lower() == host
+            and metadata.get('inboundName') == 'system-tun'
+            and target in connection.get('chains', []))
+
+
 def check(url, secret, expected, ordinary_host='example.com'):
     def connections():
         return controller.request(url, secret, '/connections').get('connections') or []
@@ -31,9 +41,7 @@ def check(url, secret, expected, ordinary_host='example.com'):
             tunnel = interface(peer)
             matched = False
             for _ in range(8):
-                matched = any(c['id'] not in before and c['metadata'].get('host', '').lower() == host
-                              and c['metadata'].get('inboundName') == 'system-tun'
-                              and target in c.get('chains', []) for c in connections())
+                matched = any(connection_matches(c, host, target, before) for c in connections())
                 if matched:
                     break
                 time.sleep(.1)

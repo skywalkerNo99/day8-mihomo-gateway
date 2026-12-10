@@ -41,6 +41,8 @@ prepare)
         esac
     done < "$src/capture.json.in" > "$base/config.json"
     install -m 500 "$src/run.sh" "$base/run.sh"
+    install -m 400 "$src/dns.py" "$base/dns.py"
+    install -m 400 "$src/proxy.py" "$base/proxy.py"
     install -m 400 "$src/public-udp.pf" "$base/public-udp.pf"
     "$base/mihomo" -t -d "$base" -f "$base/config.json" >/dev/null
     pfctl -n -a "$anchor" -f "$base/public-udp.pf"
@@ -75,9 +77,17 @@ restart)
     done
     exit 1
     ;;
-stop) if launchctl print "system/$label" >/dev/null 2>&1; then launchctl bootout "system/$label"; fi ;;
+proxy-apply) /usr/bin/python3 "$base/proxy.py" apply ;;
+proxy-restore) if [ -f "$base/proxy.py" ]; then /usr/bin/python3 "$base/proxy.py" restore; fi ;;
+stop)
+    if launchctl print "system/$label" >/dev/null 2>&1; then launchctl bootout "system/$label"; fi
+    if [ -f "$base/proxy.py" ]; then /usr/bin/python3 "$base/proxy.py" restore; fi
+    /usr/bin/python3 "$(dirname "$0")/dns.py" restore
+    ;;
 remove)
     if launchctl print "system/$label" >/dev/null 2>&1; then launchctl bootout "system/$label"; fi
+    if [ -f "$base/proxy.py" ]; then /usr/bin/python3 "$base/proxy.py" restore; fi
+    /usr/bin/python3 "$(dirname "$0")/dns.py" restore
     if [ -f "$base/owns-anchor" ] || [ -s "$token" ]; then pfctl -a "$anchor" -F rules; fi
     if [ -s "$token" ]; then pfctl -X "$(cat "$token")"; rm -f "$token"; fi
     rm -f "$job"

@@ -1,5 +1,15 @@
 # 验收记录与边界
 
+## 本机升级与自启收尾（2026-11-09）
+
+升级现场发现：保留应用目标 IP 后，Mihomo 的域名规则可使用 `sniffHost`，原验收只比较 `host` 会漏掉连接；本机物理网卡的 DNS 解析同时绕过了 TUN。已补齐连接关联字段和系统 DNS 接管，原 DNS 设置在变更前保存，支持回退恢复。
+
+收尾还发现旧 Clash 仍运行，HTTP、HTTPS、SOCKS 系统代理均指向其 7891。用户明确授权后，保存实际旧 profile、controller 与关闭的 TUN 状态，将三类系统代理切到网关 7890 并退出旧 Clash。第一次退出等待超时触发恢复，随后确认旧程序完全退出，最终收尾成功；失败尝试不计为验收通过。
+
+最终官方 `gateway macos check` 通过：四个系统 HTTPS 目标经 utun63，普通目标命中 Day8，Apple/OpenAI/ChatGPT 命中住宅出口，ChatGPT trace 匹配预期 IP，物理接口 UDP 探测获得 PF 阻断计数证据，旧 Clash 不再运行且无登录项。用户分流入口和系统 7890 入口分别完成三次 ChatGPT trace 核验，均匹配。系统 LaunchDaemon、用户 LaunchAgent 及管理 App 的登录启动均已启用，两个网络服务保持运行；未重启整台 Mac。
+
+74 项单元测试、20 项独立双核心 CDN/DNS 检查、仓库审计和 diff 空白检查通过。新增测试覆盖 DNS 与系统代理的原状态保存、重复应用、部分失败恢复，以及不接管无关或带认证的系统代理。
+
 ## macOS CDN 目标地址回归检查（2026-11-09）
 
 `PYTHONPATH=src .venv/bin/python scripts/smoke_sniff_destination.py` 启动两个独立回环核心，使用生产单 App 路由生成器和系统捕获模板，不启用 TUN。应用指定的 IPv4 服务器与域名解析出的 IPv6 服务器返回不同标记。旧配置会连接重新解析的服务器；分别恢复任意一层的旧覆盖行为均能触发失败。20 项检查覆盖 HTTP/TLS 原始 CDN IP、普通 Day8 路径、Apple/OpenAI 住宅策略、已分配虚拟 IP 的域名还原，以及直连与默认出口分别使用独立 DNS 的行为。移除直连 DNS 后，同一测试会连接错误的合成服务器并失败。

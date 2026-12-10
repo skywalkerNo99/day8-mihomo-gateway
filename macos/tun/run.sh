@@ -17,4 +17,5 @@ if [ ! -s "$token" ] || ! pfctl -si 2>/dev/null | grep -q 'Status: Enabled'; the
     case "$value" in ''|*[!0-9]*) exit 1;; esac
     echo "$value" > "$token"
 fi
+/usr/bin/python3 "$base/dns.py" apply
 exec "$base/mihomo" -d "$base" -f "$base/config.json"
