@@ -528,16 +528,28 @@ private struct LANProxyView: View {
 
 private struct Panel: View {
     @ObservedObject var model: Dashboard
+    let onHideToBackground: () -> Void
     @AppStorage("dockerContext") private var context = ""
     @State private var contexts = [String]()
     @State private var editingResidual = false
     @State private var tab = 0
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Image(systemName: "point.3.connected.trianglepath.dotted").foregroundStyle(.tint)
+            HStack(spacing: 10) {
+                if let icon = NSApp.applicationIconImage {
+                    Image(nsImage: icon).resizable().interpolation(.high).frame(width: 28, height: 28)
+                } else {
+                    Image(systemName: "point.3.connected.trianglepath.dotted").foregroundStyle(.tint)
+                }
                 Text("Day8 Gateway").font(.title2.bold())
                 Spacer()
+                Button {
+                    onHideToBackground()
+                } label: {
+                    Label("后台常驻", systemImage: "menubar.rectangle")
+                }
+                .controlSize(.small)
+                .help("关闭管理窗口并隐藏程序坞图标，仅保留顶部菜单栏常驻")
                 Menu(model.routingMode == "direct" ? "全局直连" : (model.routingMode == "day8" ? "Day8 分流" : "全局路由")) {
                     Button("关闭 Day8，全部直连") { Task { await model.setRoutingMode("direct") } }
                     Button("恢复 Day8 分流") { Task { await model.setRoutingMode("day8") } }
@@ -674,17 +686,121 @@ private struct Panel: View {
         }
     }
 }
+@MainActor private final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+    static let hideDockKey = "alwaysHideDockIcon"
+    @Published var alwaysHideDockIcon = UserDefaults.standard.bool(forKey: hideDockKey)
+    var reopenAction: (() -> Void)?
+    private var closeObserver: NSObjectProtocol?
+
+    private func mainWindows() -> [NSWindow] {
+        NSApp.windows.filter {
+            $0.styleMask.contains(.titled) && $0.level == .normal && $0.sheetParent == nil && !($0 is NSPanel)
+        }
+    }
+
+    private func hasVisibleMainWindow(excluding closing: NSWindow? = nil) -> Bool {
+        mainWindows().contains { $0 !== closing && $0.isVisible }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if alwaysHideDockIcon {
+            NSApp.setActivationPolicy(.accessory)
+        }
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let closing = note.object as? NSWindow
+            Task { @MainActor [weak self] in
+                guard let self, let closing,
+                      closing.styleMask.contains(.titled), closing.level == .normal else { return }
+                if !self.hasVisibleMainWindow(excluding: closing) {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let closeObserver {
+            NotificationCenter.default.removeObserver(closeObserver)
+            self.closeObserver = nil
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            reopenAction?()
+        }
+        return true
+    }
+
+    func showWindow(using openWindow: OpenWindowAction) {
+        if !alwaysHideDockIcon {
+            NSApp.setActivationPolicy(.regular)
+        }
+        openWindow(id: "gateway")
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in self.mainWindows() {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+    }
+
+    func hideToBackground() {
+        for window in mainWindows() where window.isVisible {
+            window.close()
+        }
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func setAlwaysHideDockIcon(_ hidden: Bool) {
+        alwaysHideDockIcon = hidden
+        UserDefaults.standard.set(hidden, forKey: Self.hideDockKey)
+        if hidden {
+            NSApp.setActivationPolicy(.accessory)
+        } else {
+            NSApp.setActivationPolicy(hasVisibleMainWindow() ? .regular : .accessory)
+        }
+    }
+}
+
 @main struct Day8Console: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @Environment(\.openWindow) private var openWindow
     @StateObject private var model = Dashboard()
     var body: some Scene {
-        Window("Day8 Gateway", id: "gateway") { Panel(model: model) }
+        Window("Day8 Gateway", id: "gateway") {
+            Panel(model: model) {
+                delegate.hideToBackground()
+            }
+            .onAppear {
+                delegate.reopenAction = { [openWindow, delegate] in
+                    delegate.showWindow(using: openWindow)
+                }
+                if !delegate.alwaysHideDockIcon {
+                    NSApp.setActivationPolicy(.regular)
+                }
+            }
+        }
         MenuBarExtra("Day8 Gateway", systemImage: "network") {
             Button("打开管理窗口") {
-                openWindow(id: "gateway")
-                NSApp.activate(ignoringOtherApps: true)
+                delegate.showWindow(using: openWindow)
             }
-            Button("隐藏到后台") { NSApp.hide(nil) }
+            Button("关闭窗口，仅留后台常驻") {
+                delegate.hideToBackground()
+            }
+            Toggle("始终隐藏程序坞图标", isOn: Binding(
+                get: { delegate.alwaysHideDockIcon },
+                set: { delegate.setAlwaysHideDockIcon($0) }
+            ))
             Divider()
             Button("关闭 Day8，全部直连") { Task { await model.setRoutingMode("direct") } }
                 .disabled(model.changingRouting)

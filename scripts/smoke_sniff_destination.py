@@ -15,7 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'tests')]
-from day8_gateway import controller, domain_policy, single_app
+from day8_gateway import config, controller, domain_policy, single_app
 from test_vault_config import fixture
 from smoke_routes import address, handshake, OK
 
@@ -121,7 +121,10 @@ def probe(port, target, target_port, host, tls):
         try:
             address = b'\x01' + socket.inet_aton(target)
         except OSError:
-            address = bytes([3, len(target)]) + target.encode()
+            try:
+                address = b'\x04' + socket.inet_pton(socket.AF_INET6, target)
+            except OSError:
+                address = bytes([3, len(target)]) + target.encode()
         sock.sendall(b'\x05\x01\x00' + address + struct.pack('!H', target_port))
         reply = reader.read(10)
         assert len(reply) == 10 and reply[1] == 0
@@ -196,14 +199,14 @@ def main():
         downstream['external-controller'] = f'127.0.0.1:{free_port()}'
         downstream['interface-name'] = 'lo0' if sys.platform == 'darwin' else 'lo'
         downstream['tun']['auto-detect-interface'] = False
-        downstream['ipv6'] = True
-        downstream['dns'].update({'enable': True, 'ipv6': True,
+        assert downstream['ipv6'] is True and downstream['dns']['ipv6'] is False
+        downstream['dns'].update({'enable': True,
                                  'nameserver': [f'tcp://127.0.0.1:{resolvers[1].server_address[1]}']})
         direct_dns = f'tcp://127.0.0.1:{resolvers[0].server_address[1]}'
         # Override only the external DNS endpoint; use the real policy renderer and core.
-        old_dns = getattr(domain_policy, 'DIRECT_DNS', None)
-        domain_policy.DIRECT_DNS = direct_dns
-        resources.callback(setattr, domain_policy, 'DIRECT_DNS', old_dns)
+        old_dns = config.DIRECT_DNS
+        config.DIRECT_DNS = direct_dns
+        resources.callback(setattr, config, 'DIRECT_DNS', old_dns)
         folder = Path(resources.enter_context(tempfile.TemporaryDirectory()))
         policy = domain_policy.Policy(downstream, folder / 'policy.enc', bytes(32))
         downstream.update(policy.render([domain_policy.rule('exact', 'cdn.example.invalid', 'DIRECT')],
@@ -228,6 +231,7 @@ def main():
         for layer, cfg in [('routing', downstream), ('capture-and-routing', upstream)]:
             for tls in (False, True):
                 for target, host, expected in [('127.0.0.1', 'cdn.example.invalid', 'original-cdn'),
+                                                ('::1', 'cdn.example.invalid', 'resolved-cdn'),
                                                 ('192.0.2.99', 'ordinary.example.invalid', 'one 192.0.2.99'),
                                                 ('192.0.2.99', 'chatgpt.com', 'two 192.0.2.99'),
                                                 ('192.0.2.99', 'www.apple.com', 'two 192.0.2.99')]:
@@ -242,7 +246,7 @@ def main():
         assert probe(downstream['mixed-port'], 'default-test.invalid', target_port, 'default-test.invalid', True) == 'one default-test.invalid'
         assert 'default-test.invalid' in resolvers[1].questions, 'Default route lost its DNS resolver'
         assert 'default-test.invalid' not in resolvers[0].questions, 'Default route used DIRECT DNS'
-        print('20 real-core checks passed: CDN IP preservation, HTTP/TLS policies, fake-IP handoff, and separate DIRECT/default DNS.')
+        print('24 real-core checks passed: IPv4/IPv6 CDN IP preservation, HTTP/TLS policies, fake-IP handoff, and separate DIRECT/default DNS.')
 
 
 if __name__ == '__main__':

@@ -46,7 +46,11 @@ launchctl print "gui/$(id -u)/io.day8gateway.macos"
 
 系统核心在仅管理员可访问的工作目录保存域名与虚拟 IP 的对应关系。维护重启使用 SIGTERM，使核心可以保存映射。
 
-两层核心的域名嗅探只用于分流，均设置 `override-destination: false`，保留应用直接指定的真实目标 IP，避免将微信等 CDN 自行选择的服务器替换为域名重新解析出的服务器。虚拟 IP 仍由系统核心还原为域名；Apple/OpenAI 的域名嗅探及住宅规则继续生效。
+系统服务启动时将当前物理上联网卡对应网络服务的 DNS 指向 TUN 内的 `198.18.0.2`，并刷新系统 DNS 缓存。原 DNS 设置先保存在系统服务的私有目录，回退或卸载时恢复；原来使用 DHCP 的服务恢复为自动获取。这样可避免本地路由器 DNS 绕过 TUN 后，把错误地址作为应用指定的 CDN 目标保留下来。换用另一张物理网卡时，需重启系统服务以登记该网络服务。已有安装须同步安装 `macos/tun/dns.py` 和 `run.sh` 后再按 SIGTERM 重启。
+
+若用户明确选择把旧 Clash 的系统代理一并交给网关，`macos/tun/admin.sh proxy-apply` 可在管理员授权后将当前网络服务的 HTTP、HTTPS、SOCKS 指向网关 7890。操作前保存原状态；只接管本机 7890/7891 的无认证代理，不接管其他活动代理。`proxy-restore` 恢复原状态，网关回退或卸载也会自动恢复。普通安装不主动设置系统代理。
+
+两层核心的域名嗅探只用于分流，均设置 `override-destination: false`，保留应用直接指定的真实目标 IP，避免将微信等 CDN 自行选择的服务器替换为域名重新解析出的服务器。虚拟 IP 仍由系统核心还原为域名；Apple/OpenAI 的域名嗅探及住宅规则继续生效。用户分流核心同时启用 `ipv6: true`（保持 `dns.ipv6: false`），使微信等应用直接拨号的国内 IPv6 CDN 地址（如 `qlogo.cn`、`qq.com` 和 `cn-networks` 网段）可正常经物理网卡直连，而不因 `ip version error` 失败。
 
 旧安装应用此修复时需同时更新系统捕获配置并保留回退副本；`macos upgrade` 只更新用户登录服务。系统核心按上述 SIGTERM 方式重启后，运行 `./gateway macos check` 复验。
 
@@ -147,4 +151,4 @@ PYTHONPATH=src .venv/bin/python -m day8_gateway.desktop probe-status
 
 在 Mac 单 App 模式中，住宅规则、自定义规则优先。剩余 TCP 请求中，域名以 `.cn` 结尾，或目标 IP 命中本机 `cn-networks` 网段表，则绑定上联网卡直连。IP 判定同时覆盖域名解析结果和直接使用 IP 的连接，例如 SSH 配置中的 IP 地址。归属不明及其他国家或地区的普通公网目标按原策略走 Day8。日志中的 DomainSuffix(cn) 和 RuleSet(cn-networks) 分别对应后缀和 IP 判定。IP 地理库是估计值，CDN 的解析结果会随地点和时间变化。对返回多个地址的域名，IP 规则按核心此次解析选中的地址判断，不代表域名所有地址均在大陆。[网段版本与更新步骤](../rules/SOURCES.md)
 
-菜单栏的 Day8 Gateway 图标可隐藏或重新打开管理窗口。关闭窗口或按 ⌘Q 退出管理 App 后，系统 TUN 和登录服务继续分流、记录连接和执行已启用的定时测速。下次登录时 launchd 自动恢复服务。重新打开 Day8 Gateway 即可查看后台积累的内存日志。
+菜单栏的 Day8 Gateway 图标可随时重新打开管理窗口或切换全局直连。关闭管理窗口（点击红点、按 ⌘W 或点右上角「后台常驻」）会自动隐藏程序坞（Dock）图标，仅保留顶部菜单栏常驻后台；也可以在菜单栏勾选「始终隐藏程序坞图标」。按 ⌘Q 退出管理 App 后，系统 TUN 和登录服务继续分流、记录连接和执行已启用的定时测速。下次登录时 launchd 自动恢复服务。重新打开 Day8 Gateway 即可查看后台积累的内存日志。

@@ -18,6 +18,10 @@ def link_key(key):
 
 def routing(payload, key, adapter_port):
     cfg = config.native(payload, PORT, adapter_port, CONTROLLER)
+    # System TUN captures IPv6 traffic; allow IPv6 literal destinations (such as
+    # mainland CDN servers selected directly by apps like WeChat) to dial out
+    # while keeping dns.ipv6=False so domain lookups stay IPv4.
+    cfg['ipv6'] = True
     # Use SNI/Host for policy without replacing an application's chosen CDN IP.
     cfg['sniffer']['override-destination'] = False
     cfg['log-level'] = 'info'

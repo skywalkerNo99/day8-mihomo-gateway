@@ -55,6 +55,8 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(capture['profile']['store-fake-ip'])
         self.assertTrue(capture['tun']['auto-route'])
         self.assertFalse(routing['tun']['enable'])
+        self.assertTrue(routing['ipv6'])
+        self.assertFalse(routing['dns']['ipv6'])
         self.assertEqual(capture['rules'][0], 'NETWORK,UDP,REJECT')
         self.assertEqual(routing['rules'][0], 'NETWORK,UDP,REJECT')
         self.assertEqual(capture['rules'][1:], ['MATCH,Gateway', 'MATCH,REJECT'])
