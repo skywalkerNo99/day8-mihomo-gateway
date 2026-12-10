@@ -686,11 +686,59 @@ private struct Panel: View {
         }
     }
 }
+private func menuBarIcon() -> NSImage {
+    let size = NSSize(width: 18, height: 18)
+    let image = NSImage(size: size, flipped: false) { rect in
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        let color = NSColor.black.cgColor
+        ctx.setStrokeColor(color)
+        ctx.setFillColor(color)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        // Subtle outer gateway ring + crisp dual-hop split motif matching AppIcon.
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        ctx.setLineWidth(1.25)
+        ctx.addArc(center: center, radius: 7.4, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+        ctx.strokePath()
+
+        let left = CGPoint(x: 4.5, y: 9.0)
+        let mid = CGPoint(x: 8.9, y: 9.0)
+        let topRight = CGPoint(x: 13.3, y: 12.1)
+        let bottomRight = CGPoint(x: 13.3, y: 5.9)
+
+        ctx.setLineWidth(1.75)
+        ctx.move(to: left)
+        ctx.addLine(to: mid)
+        ctx.addCurve(to: topRight, control1: CGPoint(x: 10.8, y: 9.0), control2: CGPoint(x: 11.2, y: 12.1))
+        ctx.move(to: mid)
+        ctx.addCurve(to: bottomRight, control1: CGPoint(x: 10.8, y: 9.0), control2: CGPoint(x: 11.2, y: 5.9))
+        ctx.strokePath()
+
+        for (pt, r) in [(left, CGFloat(1.75)), (mid, CGFloat(1.55)), (topRight, CGFloat(1.9)), (bottomRight, CGFloat(1.65))] {
+            ctx.addArc(center: pt, radius: r, startAngle: 0, endAngle: .pi * 2, clockwise: false)
+            ctx.fillPath()
+        }
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     static let hideDockKey = "alwaysHideDockIcon"
     @Published var alwaysHideDockIcon = UserDefaults.standard.bool(forKey: hideDockKey)
     var reopenAction: (() -> Void)?
     private var closeObserver: NSObjectProtocol?
+
+    override init() {
+        // Keep the status item visible on the right side of notched MacBook menu bars
+        // unless the user has explicitly repositioned it via Command-drag.
+        UserDefaults.standard.register(defaults: ["NSStatusItem Preferred Position Item-0": 350.0])
+        super.init()
+    }
 
     private func mainWindows() -> [NSWindow] {
         NSApp.windows.filter {
@@ -790,7 +838,7 @@ private struct Panel: View {
                 }
             }
         }
-        MenuBarExtra("Day8 Gateway", systemImage: "network") {
+        MenuBarExtra {
             Button("打开管理窗口") {
                 delegate.showWindow(using: openWindow)
             }
@@ -809,6 +857,9 @@ private struct Panel: View {
             if !model.routingError.isEmpty { Text(model.routingError) }
             Divider()
             Button("退出管理界面（网关继续运行）") { NSApp.terminate(nil) }
+        } label: {
+            Image(nsImage: menuBarIcon())
+                .accessibilityLabel("Day8 Gateway")
         }
     }
 }
