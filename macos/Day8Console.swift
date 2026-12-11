@@ -11,6 +11,7 @@ struct Route: Decodable, Identifiable {
 }
 
 struct Reply: Decodable {
+    var traffic: TrafficReport?
     var residual: ResidualFields?
     var domainRules: [DomainRule]?
     var protectedDomains: [String]?
@@ -53,7 +54,14 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
     try await Task.detached {
         let process = Process()
         process.executableURL = support.appendingPathComponent(".venv/bin/python")
-        process.arguments = ["-m", "day8_gateway.desktop"] + arguments
+        if arguments == ["traffic-report"] {
+            guard let script = Bundle.main.url(forResource: "traffic_report", withExtension: "py") else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            process.arguments = ["-I", script.path]
+        } else {
+            process.arguments = ["-m", "day8_gateway.desktop"] + arguments
+        }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         process.environment = ["HOME": home, "PYTHONPATH": support.appendingPathComponent("src").path,
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin",
@@ -562,6 +570,7 @@ private struct Panel: View {
                 Text("Day8 线路").tag(3)
                 Text("域名路由").tag(4)
                 Text("连接日志").tag(5)
+                Text("流量统计").tag(6)
                 Text("配置与账户").tag(1)
                 Text("Linux 容器").tag(2)
             }.pickerStyle(.segmented).labelsHidden()
@@ -605,6 +614,8 @@ private struct Panel: View {
                 if model.routingMode != "direct" && model.checked != nil && model.snapshot?.nodes == nil {
                     Text("本次未能读取测速结果，可点「立即测速」重试。").foregroundStyle(.secondary)
                 }
+            } else if tab == 6 {
+                TrafficView()
             } else if tab == 4 {
                 DomainRulesView()
             } else if tab == 5 {
