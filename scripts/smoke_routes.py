@@ -171,7 +171,8 @@ def run(binary):
                     'lh3.googleusercontent.com', 'www.youtube.com', 'i.ytimg.com',
                 )]
                 routes += [(host, 'one') for host in (
-                    'notgoogle.com', 'google.com.example.invalid', 'antigravity.google.example.invalid',
+                    'dl.google.com', 'notgoogle.com', 'google.com.example.invalid',
+                    'antigravity.google.example.invalid',
                     'tenant.appspot.com', 'tenant.run.app', 'tenant.web.app',
                 )]
                 for host, expected in routes:
@@ -181,12 +182,13 @@ def run(binary):
                 for down in (peer.second_down, peer.first_down):
                     down.set()
                     for host in ('chatgpt.com', 'claude.ai', 'api.anthropic.com',
-                                 'gemini.google.com', 'antigravity.google', 'new.example.invalid'):
+                                 'gemini.google.com', 'antigravity.google', 'dl.google.com',
+                                 'new.example.invalid'):
                         try:
                             result = probe(port, host)
                         except (ConnectionResetError, BrokenPipeError):
                             result = ''
-                        expected = 'one ' + host if down is peer.second_down and host.endswith('.invalid') else ''
+                        expected = 'one ' + host if down is peer.second_down and host in ('dl.google.com', 'new.example.invalid') else ''
                         assert result == expected, (host, result)
                     down.clear()
                     assert probe(port, 'chatgpt.com') == 'two chatgpt.com'

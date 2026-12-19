@@ -1,0 +1,3 @@
+# Public bulk-download hosts excluded from residential-domains and routed directly via Day8.
+payload:
+  - dl.google.com

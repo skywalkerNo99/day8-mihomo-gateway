@@ -108,13 +108,19 @@ def apply_routes(cfg, payload, adapter_port, rules_dir):
     cfg['proxies'] = nodes(payload, adapter_port)
     for key in ('proxy-providers', 'proxy-groups', 'sub-rules', 'listeners', 'tunnels'):
         cfg.pop(key, None)
+    day8_domains = yaml.safe_load((Path(rules_dir) / 'day8-domains.yaml').read_text()).get('payload') or []
     domains = yaml.safe_load((Path(rules_dir) / 'residential-domains.yaml').read_text())['payload']
-    cfg['rule-providers'] = {
+    cfg['rule-providers'] = {}
+    if day8_domains:
+        cfg['rule-providers']['day8-domains'] = {'type': 'inline', 'behavior': 'domain', 'payload': day8_domains}
+    cfg['rule-providers'].update({
         'residential-domains': {'type': 'inline', 'behavior': 'domain', 'payload': domains},
         'apple-ips': {'type': 'inline', 'behavior': 'ipcidr', 'payload': APPLE_IPS},
-    }
+    })
     rules.append('NETWORK,UDP,REJECT')
-    for name in cfg['rule-providers']:
+    if day8_domains:
+        rules.extend(f'RULE-SET,day8-domains,{out}' for out in (TRANSPORT, 'REJECT'))
+    for name in ('residential-domains', 'apple-ips'):
         suffix = ',no-resolve' if name == 'apple-ips' else ''
         rules.extend(f'RULE-SET,{name},{out}{suffix}' for out in (EGRESS, 'REJECT'))
     cfg['rules'] = [*rules, f'MATCH,{TRANSPORT}', 'MATCH,REJECT']

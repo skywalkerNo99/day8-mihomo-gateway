@@ -27,6 +27,8 @@
 
 [Antigravity 企业网络要求](https://antigravity.google/docs/enterprise#network-allowlists-and-mtls-endpoints)列出的全局、地区和 mTLS API 均由 `googleapis.com` 后缀覆盖。[Antigravity 官方下载页](https://antigravity.google/download)使用 `antigravity.google`、`storage.googleapis.com` 和 `edgedl.me.gvt1.com`。
 
+公开静态软件包下载域名（如 `dl.google.com`）维护在 `day8-domains.yaml`，优先于 `residential-domains.yaml` 走单跳 Day8，避免大文件下载占用住宅出口带宽。
+
 ## 中国大陆 IP 归属
 
 IP Geolocation by [DB-IP](https://db-ip.com/db/download/ip-to-country-lite)，使用 2026-11 的 IP to Country Lite，许可为 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。`cn-networks.txt` 是提取 country code 为 CN 的地址范围再无损合并为 IPv4/IPv6 CIDR 的派生版本。HK、MO、TW 分列，不归入 CN。

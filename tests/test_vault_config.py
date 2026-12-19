@@ -65,9 +65,14 @@ class RoutingTests(unittest.TestCase):
 
     def test_residential_routes_reject_failure_and_use_day8_dns(self):
         cfg = config.native(fixture())
-        for name in cfg['rule-providers']:
+        udp = cfg['rules'].index('NETWORK,UDP,REJECT')
+        day8 = cfg['rules'].index('RULE-SET,day8-domains,Day8-native')
+        self.assertLess(udp, day8)
+        self.assertEqual(cfg['rules'][day8 + 1], 'RULE-SET,day8-domains,REJECT')
+        for name in ('residential-domains', 'apple-ips'):
             suffix = ',no-resolve' if name == 'apple-ips' else ''
             index = cfg['rules'].index(f'RULE-SET,{name},Residual-egress{suffix}')
+            self.assertLess(day8 + 1, index)
             self.assertEqual(cfg['rules'][index+1], f'RULE-SET,{name},REJECT{suffix}')
         self.assertEqual(cfg['dns']['nameserver'], ['https://1.1.1.1/dns-query#Day8-native'])
 
