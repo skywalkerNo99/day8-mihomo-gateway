@@ -3,6 +3,7 @@ import argparse
 from contextlib import ExitStack
 import gzip
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -108,6 +109,41 @@ def unlocked():
     residual.load(HOME, vault, key, payload)
     node_updates.load_saved(HOME, vault, key, payload)
     return payload, key
+
+
+def day8_udp_ips(payload, vault_key):
+    ips = set()
+    servers = [payload['day8']['server']]
+    try:
+        entries = catalog.read(HOME, vault_key)
+    except (OSError, ValueError):
+        entries = []
+    for entry in entries:
+        node = entry.get('node') if isinstance(entry, dict) else None
+        if isinstance(node, dict) and isinstance(node.get('server'), str):
+            servers.append(node['server'])
+    for host in servers:
+        try:
+            ips.add(str(ipaddress.ip_address(host)))
+        except ValueError:
+            pass
+    return sorted(ips)
+
+
+def upgrade_tun():
+    payload, vault_key = unlocked()
+    key = single_app.link_key(vault_key)
+    ips = day8_udp_ips(payload, vault_key)
+    with tempfile.NamedTemporaryFile('w', dir=HOME, prefix='.day8-udp-allow-', delete=False) as f:
+        allow_path = Path(f.name)
+        os.chmod(allow_path, 0o600)
+        f.write('\n'.join(ips) + ('\n' if ips else ''))
+    try:
+        admin('update-tun', allow_path, key=key)
+    finally:
+        allow_path.unlink(missing_ok=True)
+    accept()
+    print('Updated system TUN capture config and PF Day8 UDP allowlist.', flush=True)
 
 
 def install_binary(package):
@@ -290,7 +326,15 @@ def migrate(previous=None):
         print('New routing core and authenticated handoff passed ChatGPT exit check.', flush=True)
         print('Installing native capture service and validating PF rules.', flush=True)
         current_stage = 'capture_prepare'
-        admin('prepare', pkg, key=key)
+        ips = day8_udp_ips(payload, vault_key)
+        with tempfile.NamedTemporaryFile('w', dir=HOME, prefix='.day8-udp-allow-', delete=False) as f:
+            allow_path = Path(f.name)
+            os.chmod(allow_path, 0o600)
+            f.write('\n'.join(ips) + ('\n' if ips else ''))
+        try:
+            admin('prepare', pkg, allow_path, key=key)
+        finally:
+            allow_path.unlink(missing_ok=True)
         state['prepared'] = True
         install.atomic(STATE, json.dumps(state).encode())
         current_stage = 'udp_guard'
@@ -327,7 +371,7 @@ def migrate(previous=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['preflight', 'migrate', 'rollback', 'check'])
+    parser.add_argument('action', choices=['preflight', 'migrate', 'rollback', 'check', 'upgrade-tun'])
     action = parser.parse_args().action
     if sys.platform != 'darwin' or os.geteuid() == 0:
         sys.exit('Run as the enrolled macOS login user.')
@@ -339,7 +383,7 @@ def main():
     if action == 'migrate':
         preflight()
     authorize()
-    {'migrate': migrate, 'rollback': restore, 'check': accept}[action]()
+    {'migrate': migrate, 'rollback': restore, 'check': accept, 'upgrade-tun': upgrade_tun}[action]()
 
 
 if __name__ == '__main__':

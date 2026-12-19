@@ -54,19 +54,22 @@ class CaptureTests(unittest.TestCase):
         self.assertFalse(capture['allow-lan'])
         self.assertTrue(capture['profile']['store-fake-ip'])
         self.assertTrue(capture['tun']['auto-route'])
+        self.assertTrue(gateway['udp'])
         self.assertFalse(routing['tun']['enable'])
         self.assertTrue(routing['ipv6'])
         self.assertFalse(routing['dns']['ipv6'])
-        self.assertEqual(capture['rules'][0], 'NETWORK,UDP,REJECT')
+        self.assertEqual(capture['rules'], ['MATCH,Gateway', 'MATCH,REJECT'])
         self.assertEqual(routing['rules'][0], 'NETWORK,UDP,REJECT')
-        self.assertEqual(capture['rules'][1:], ['MATCH,Gateway', 'MATCH,REJECT'])
         self.assertEqual(routing['proxies'][1]['dialer-proxy'], 'Day8-native')
         self.assertEqual(routing['rules'][-2:], ['MATCH,Day8-native', 'MATCH,REJECT'])
         job = plistlib.loads((assets / 'io.day8gateway.tun.plist').read_bytes())
         self.assertTrue(job['KeepAlive'] and job['RunAtLoad'])
         self.assertEqual(job['ProgramArguments'], ['/Library/PrivilegedHelperTools/io.day8gateway.tun/run.sh'])
         device = capture['tun']['device']
-        self.assertIn('block drop out quick on ! ' + device + ' proto udp', (assets / 'public-udp.pf').read_text())
+        pf = (assets / 'public-udp.pf').read_text()
+        self.assertIn('pass out quick on ! ' + device + ' proto udp from any to <day8_udp_allow>', pf)
+        self.assertIn('block drop out quick on ! ' + device + ' proto udp', pf)
+        self.assertLess(pf.index('<day8_udp_allow>'), pf.index('day8-public-udp'))
 
 
 class RuntimeModeTests(unittest.IsolatedAsyncioTestCase):

@@ -105,6 +105,27 @@ async def dial_probe(host, port, interface):
         raise
 
 
+async def dial_udp(host, port, interface, protocol_factory):
+    loop = asyncio.get_running_loop()
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return await loop.create_datagram_endpoint(protocol_factory, remote_addr=(host, port))
+    if not interface:
+        return await loop.create_datagram_endpoint(protocol_factory, remote_addr=(host, port))
+    family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
+    conn = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        level, option = (socket.IPPROTO_IP, 25) if ip.version == 4 else (socket.IPPROTO_IPV6, 125)
+        conn.setsockopt(level, option, interface)
+        conn.setblocking(False)
+        conn.connect((host, port))
+        return await loop.create_datagram_endpoint(protocol_factory, sock=conn)
+    except BaseException:
+        conn.close()
+        raise
+
+
 async def probe(entry, interface):
     async def dial(host, port):
         return await dial_probe(host, port, interface)

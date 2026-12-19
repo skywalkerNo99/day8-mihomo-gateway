@@ -99,8 +99,9 @@ class Policy:
     def render(self, rows, interface):
         proxies = list(self.proxies)
         dns = dict(self.dns)
+        udp_enabled = any(p.get('udp') for p in proxies if p['name'] == config.TRANSPORT)
         if interface:
-            proxies.append({'name': config.PHYSICAL_DIRECT, 'type': 'direct', 'udp': False,
+            proxies.append({'name': config.PHYSICAL_DIRECT, 'type': 'direct', 'udp': udp_enabled,
                             'interface-name': interface})
             # Resolve DIRECT destinations through the same physical uplink, so
             # CDN selection does not inherit the VPN resolver's network location.

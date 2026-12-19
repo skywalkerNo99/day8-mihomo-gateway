@@ -51,8 +51,11 @@ def direct_only(cfg, *, physical):
     """Keep the TUN and UDP guards while bypassing both VPN hops and VPN DNS."""
     proxies = [p for p in cfg['proxies'] if p['name'] == PHYSICAL_DIRECT]
     outbound = (PHYSICAL_DIRECT if proxies else 'REJECT') if physical else 'DIRECT'
-    guard = cfg['rules'].index('NETWORK,UDP,REJECT')
-    rules = cfg['rules'][:guard + 1]
+    if 'NETWORK,UDP,REJECT' in cfg['rules']:
+        guard = cfg['rules'].index('NETWORK,UDP,REJECT')
+        rules = cfg['rules'][:guard + 1]
+    else:
+        rules = [r for r in cfg['rules'] if r.endswith(',DIRECT') or r.endswith(',DIRECT,no-resolve')]
     if outbound != 'REJECT':
         rules.append(f'MATCH,{outbound}')
     nameservers = [f'{DIRECT_DNS}#{outbound}' if outbound != 'REJECT' else 'rcode://server_failure']
@@ -60,52 +63,67 @@ def direct_only(cfg, *, physical):
     return {**cfg, 'proxies': proxies, 'rules': [*rules, 'MATCH,REJECT'], 'dns': dns}
 
 
-def bootstrap(payload):
+def bootstrap(payload, network='TCP'):
     day8 = payload['day8']
     try:
         ip = ipaddress.ip_address(day8['server'])
         target = f"IP-CIDR{'6' if ip.version == 6 else ''},{ip}/{ip.max_prefixlen},no-resolve"
     except ValueError:
         target = f"DOMAIN,{day8['server']}"
-    return f"AND,((NETWORK,TCP),(DST-PORT,{day8['port']}),({target})),DIRECT"
+    return f"AND,((NETWORK,{network}),(DST-PORT,{day8['port']}),({target})),DIRECT"
 
 
 def node_update(cfg, payload, node):
     """Keep both bootstrap targets reachable while verifying a TUN node change."""
-    previous = bootstrap(payload)
-    replacement = bootstrap({**payload, 'day8': node})
-    if not (cfg.get('tun') or {}).get('enable') or previous == replacement:
+    if not (cfg.get('tun') or {}).get('enable'):
         return cfg, cfg
-    position = cfg['rules'].index(previous)
     rules = list(cfg['rules'])
-    rules[position] = replacement
+    staged_rules = list(cfg['rules'])
+    changed = False
+    for network in ('TCP', 'UDP'):
+        previous = bootstrap(payload, network)
+        replacement = bootstrap({**payload, 'day8': node}, network)
+        if previous == replacement or previous not in rules:
+            continue
+        changed = True
+        pos = rules.index(previous)
+        rules[pos] = replacement
+        spos = staged_rules.index(previous)
+        staged_rules[spos:spos + 1] = [previous, replacement]
+    if not changed:
+        return cfg, cfg
     updated = {**cfg, 'rules': rules}
-    staged = {**updated, 'rules': rules[:position] + [previous] + rules[position:]}
+    staged = {**cfg, 'rules': staged_rules}
     return updated, staged
 
 
-def nodes(payload, adapter_port):
+def nodes(payload, adapter_port, udp=False):
     res = payload['residual']
+    udp_enabled = bool(udp)
     return [
-        {'name': TRANSPORT, 'type': 'socks5', 'server': '127.0.0.1', 'port': adapter_port, 'udp': False},
+        {'name': TRANSPORT, 'type': 'socks5', 'server': '127.0.0.1', 'port': adapter_port, 'udp': udp_enabled},
         {'name': EGRESS, 'type': 'socks5', **{k: res[k] for k in ('server', 'port', 'username', 'password')},
-         'udp': False, 'dialer-proxy': TRANSPORT},
+         'udp': udp_enabled, 'dialer-proxy': TRANSPORT},
     ]
 
 
-def apply_routes(cfg, payload, adapter_port, rules_dir):
+def apply_routes(cfg, payload, adapter_port, rules_dir, udp=False):
     has_tun = (cfg.get('tun') or {}).get('enable')
+    udp_enabled = bool(udp)
     rules = []
     if has_tun:
-        # A protected hostname can resolve to a private IP (split DNS or hosts).
-        # Reject its UDP before a TUN-local DIRECT exception can match.
-        rules.append('AND,((NETWORK,UDP),(RULE-SET,residential-domains)),REJECT')
-        rules.append(bootstrap(payload))
+        if not udp_enabled:
+            # A protected hostname can resolve to a private IP (split DNS or hosts).
+            # Reject its UDP before a TUN-local DIRECT exception can match.
+            rules.append('AND,((NETWORK,UDP),(RULE-SET,residential-domains)),REJECT')
+        rules.append(bootstrap(payload, 'TCP'))
+        if udp_enabled:
+            rules.append(bootstrap(payload, 'UDP'))
         for subnet in LOCAL_NETS:
             kind = 'IP-CIDR6' if ':' in subnet else 'IP-CIDR'
             rules.append(f'{kind},{subnet},DIRECT,no-resolve')
 
-    cfg['proxies'] = nodes(payload, adapter_port)
+    cfg['proxies'] = nodes(payload, adapter_port, udp=udp_enabled)
     for key in ('proxy-providers', 'proxy-groups', 'sub-rules', 'listeners', 'tunnels'):
         cfg.pop(key, None)
     day8_domains = yaml.safe_load((Path(rules_dir) / 'day8-domains.yaml').read_text()).get('payload') or []
@@ -117,7 +135,8 @@ def apply_routes(cfg, payload, adapter_port, rules_dir):
         'residential-domains': {'type': 'inline', 'behavior': 'domain', 'payload': domains},
         'apple-ips': {'type': 'inline', 'behavior': 'ipcidr', 'payload': APPLE_IPS},
     })
-    rules.append('NETWORK,UDP,REJECT')
+    if not udp_enabled:
+        rules.append('NETWORK,UDP,REJECT')
     if day8_domains:
         rules.extend(f'RULE-SET,day8-domains,{out}' for out in (TRANSPORT, 'REJECT'))
     for name in ('residential-domains', 'apple-ips'):
@@ -137,10 +156,10 @@ def apply_routes(cfg, payload, adapter_port, rules_dir):
     return cfg
 
 
-def native(payload, port=17890, adapter_port=17889, controller_port=17891, tun=False, bind='127.0.0.1'):
+def native(payload, port=17890, adapter_port=17889, controller_port=17891, tun=False, bind='127.0.0.1', udp=False):
     validate(payload)
     cfg = {'mixed-port': port, 'allow-lan': bind != '127.0.0.1', 'bind-address': bind,
            'log-level': 'warning', 'ipv6': False, 'external-controller': f'127.0.0.1:{controller_port}',
            'secret': secrets.token_hex(24), 'tun': {'enable': tun, 'stack': 'system', 'auto-route': True,
            'auto-detect-interface': True, 'dns-hijack': ['any:53', 'tcp://any:53']}}
-    return apply_routes(cfg, payload, adapter_port, RULES_DIR)
+    return apply_routes(cfg, payload, adapter_port, RULES_DIR, udp=udp)

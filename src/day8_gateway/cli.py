@@ -50,6 +50,7 @@ def native_args(parser):
     parser.add_argument('--controller-port', type=int, default=17891)
     parser.add_argument('--mihomo', type=Path, default=ROOT / '.tools/mihomo')
     parser.add_argument('--bind', choices=['127.0.0.1', '0.0.0.0'], default='127.0.0.1', help='Explicit listener address; use 0.0.0.0 only behind container/firewall access controls')
+    parser.add_argument('--udp', action='store_true', help='Enable Muon UDP and two-hop SOCKS5 UDP forwarding')
 
 
 def main():
@@ -84,7 +85,7 @@ def main():
     verify = commands.add_parser('verify')
     verify.add_argument('--proxy', help='Explicit loopback HTTP/SOCKS proxy; macOS routing core defaults to port 17890')
     mac = commands.add_parser('macos', help='Install or manage the macOS single-app TUN')
-    mac.add_argument('action', choices=['install', 'migrate', 'preflight', 'check', 'rollback', 'upgrade', 'remove'])
+    mac.add_argument('action', choices=['install', 'migrate', 'preflight', 'check', 'rollback', 'upgrade', 'upgrade-tun', 'remove'])
     args = parser.parse_args()
     args.root = ROOT
     logging.basicConfig(level=logging.WARNING, format='%(levelname)s %(message)s')
@@ -179,10 +180,13 @@ def main():
                 raise UserError('容器自动解锁失败。请核对 vault 和密钥卷，必要时重新运行 enroll-container。') from None
         else:
             payload = unlock(args)
-        cfg = config.native(payload, args.port, args.adapter_port, args.controller_port, args.tun, args.bind)
+        cfg = config.native(payload, args.port, args.adapter_port, args.controller_port, args.tun, args.bind, udp=args.udp)
         if args.command == 'run-container-tun':
             linux_tun.configure(cfg)
-            linux_tun.prepare()
+            if args.udp:
+                linux_tun.prepare(day8_udp=linux_tun.resolve_udp_allow(payload['day8']))
+            else:
+                linux_tun.prepare()
         runtime.start(payload, cfg, args, args.detach)
     return 0
 

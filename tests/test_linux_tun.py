@@ -85,3 +85,61 @@ class LinuxContainerTunTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 linux_tun.prepare()
         run.assert_not_called()
+
+    def test_udp_mode_enables_two_hop_udp_and_updates_both_bootstrap_rules(self):
+        base = fixture()
+        cfg = config.native(base, port=7890, tun=True, udp=True)
+        linux_tun.configure(cfg)
+        self.assertTrue(all(p['udp'] for p in cfg['proxies']))
+        self.assertNotIn('NETWORK,UDP,REJECT', cfg['rules'])
+        self.assertIn(config.bootstrap(base, 'TCP'), cfg['rules'])
+        self.assertIn(config.bootstrap(base, 'UDP'), cfg['rules'])
+        self.assertEqual(cfg['rules'][-2:], ['MATCH,Day8-native', 'MATCH,REJECT'])
+
+        new_node = {**base['day8'], 'server': '198.51.100.42', 'port': 8443}
+        updated, staged = config.node_update(cfg, base, new_node)
+        for net in ('TCP', 'UDP'):
+            old_rule = config.bootstrap(base, net)
+            new_rule = config.bootstrap({**base, 'day8': new_node}, net)
+            self.assertIn(old_rule, staged['rules'])
+            self.assertIn(new_rule, staged['rules'])
+            self.assertNotIn(old_rule, updated['rules'])
+            self.assertIn(new_rule, updated['rules'])
+
+        direct = config.direct_only(cfg, physical=False)
+        self.assertEqual(direct['rules'][-2:], ['MATCH,DIRECT', 'MATCH,REJECT'])
+
+    def test_kernel_guard_in_udp_mode_allows_only_tun_and_day8_server_udp(self):
+        with patch.object(linux_tun.sys, 'platform', 'linux'), \
+             patch.object(linux_tun.os, 'geteuid', return_value=0), \
+             patch.object(linux_tun.Path, 'is_file', return_value=True), \
+             patch.object(linux_tun.Path, 'is_char_device', return_value=True), \
+             patch.object(linux_tun.Path, 'read_text', return_value='1\n'), \
+             patch.object(linux_tun.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+            linux_tun.prepare(day8_udp=[('192.0.2.10', 443)])
+        restore = next(call for call in run.call_args_list if call.args[0][0] == 'iptables-restore')
+        body = restore.kwargs['input']
+        self.assertIn('-A DAY8_UDP -o day8tun0 -j RETURN', body)
+        self.assertIn('-A DAY8_UDP -d 192.0.2.10/32 -p udp --dport 443 -j RETURN', body)
+        self.assertIn('-A DAY8_UDP -j REJECT --reject-with icmp-port-unreachable', body)
+
+    def test_container_tun_cli_passes_udp_flag_and_day8_allowlist(self):
+        base = fixture()
+        with patch.object(cli.sys, 'argv', ['gateway', 'run-container-tun', '--udp']), \
+             patch.object(cli.os, 'geteuid', return_value=0), \
+             patch.object(cli.Path, 'is_file', return_value=True), \
+             patch.object(cli.container_key, 'unlock', return_value=base), \
+             patch.object(cli.container_key, 'read_key', return_value=bytes(range(32))), \
+             patch.object(cli.node_updates, 'load_saved'), \
+             patch.object(linux_tun, 'prepare') as prepare, \
+             patch.object(cli.runtime, 'start') as start:
+            self.assertEqual(cli.main(), 0)
+        prepare.assert_called_once_with(day8_udp=[(base['day8']['server'], base['day8']['port'])])
+        _, cfg, _, _ = start.call_args.args
+        self.assertTrue(all(p['udp'] for p in cfg['proxies']))
+        self.assertNotIn('NETWORK,UDP,REJECT', cfg['rules'])
+
+    def test_single_app_routing_udp_flag_enables_handoff_listener_udp(self):
+        cfg = single_app.routing(fixture(), bytes(32), 17899, udp=True)
+        self.assertTrue(cfg['listeners'][0]['udp'])
+        self.assertTrue(all(p['udp'] for p in cfg['proxies']))

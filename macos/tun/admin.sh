@@ -43,11 +43,65 @@ prepare)
     install -m 500 "$src/run.sh" "$base/run.sh"
     install -m 400 "$src/dns.py" "$base/dns.py"
     install -m 400 "$src/proxy.py" "$base/proxy.py"
+    if [ -n "${3:-}" ] && [ -f "$3" ]; then
+        install -m 400 "$3" "$base/day8-udp-allow.txt"
+    else
+        : > "$base/day8-udp-allow.txt"
+        chmod 400 "$base/day8-udp-allow.txt"
+    fi
     install -m 400 "$src/public-udp.pf" "$base/public-udp.pf"
     "$base/mihomo" -t -d "$base" -f "$base/config.json" >/dev/null
     pfctl -n -a "$anchor" -f "$base/public-udp.pf"
     install -o root -g wheel -m 644 "$src/$label.plist" "$job"
     trap - EXIT
+    ;;
+update-tun)
+    src=$(cd "$(dirname "$0")" && pwd)
+    [ -d "$base" ] && [ -x "$base/mihomo" ] || { echo "TUN installation missing."; exit 1; }
+    read -r key
+    [ "${#key}" = 64 ] || exit 2
+    case "$key" in *[!0-9a-f]*) exit 2;; esac
+    stage=$(mktemp -d "$base/.upgrade.XXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    while IFS= read -r line; do
+        case "$line" in
+            *'__HANDOFF_KEY__'*) printf '%s%s%s\n' "${line%%__HANDOFF_KEY__*}" "$key" "${line#*__HANDOFF_KEY__}";;
+            *) printf '%s\n' "$line";;
+        esac
+    done < "$src/capture.json.in" > "$stage/config.json"
+    chmod 400 "$stage/config.json"
+    "$base/mihomo" -t -d "$base" -f "$stage/config.json" >/dev/null
+    if [ -n "${2:-}" ] && [ -f "$2" ]; then
+        install -m 400 "$2" "$stage/day8-udp-allow.txt"
+    else
+        : > "$stage/day8-udp-allow.txt"
+        chmod 400 "$stage/day8-udp-allow.txt"
+    fi
+    install -m 400 "$src/public-udp.pf" "$stage/public-udp.pf"
+    # Stage allowlist before pfctl syntax check because public-udp.pf references the fixed path.
+    if [ -f "$base/day8-udp-allow.txt" ]; then cp "$base/day8-udp-allow.txt" "$stage/old-allow.txt"; fi
+    mv "$stage/day8-udp-allow.txt" "$base/day8-udp-allow.txt"
+    if ! pfctl -n -a "$anchor" -f "$stage/public-udp.pf"; then
+        if [ -f "$stage/old-allow.txt" ]; then mv "$stage/old-allow.txt" "$base/day8-udp-allow.txt"; else rm -f "$base/day8-udp-allow.txt"; fi
+        exit 1
+    fi
+    mv "$stage/config.json" "$base/config.json"
+    mv "$stage/public-udp.pf" "$base/public-udp.pf"
+    install -m 500 "$src/run.sh" "$base/run.sh"
+    pfctl -a "$anchor" -f "$base/public-udp.pf"
+    pfctl -a "$anchor" -t day8_udp_allow -T replace -f "$base/day8-udp-allow.txt"
+    pid_of_core() { launchctl print "system/$label" | awk '$1=="pid" && $2=="=" {print $3;exit}'; }
+    previous=$(pid_of_core)
+    [ -n "$previous" ] || exit 1
+    launchctl kill SIGTERM "system/$label"
+    tries=0
+    while [ "$tries" -lt 100 ]; do
+        current=$(pid_of_core)
+        if [ -n "$current" ] && [ "$current" != "$previous" ]; then exit 0; fi
+        tries=$((tries+1))
+        sleep .25
+    done
+    exit 1
     ;;
 guard)
     pfctl -sr 2>/dev/null | grep -Fq 'anchor "com.apple/*"'

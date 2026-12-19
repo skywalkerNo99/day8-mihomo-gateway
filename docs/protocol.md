@@ -11,7 +11,9 @@
 - 请求头包含时间戳、目标地址与随机 padding；数据按加密长度、加密载荷拆帧。
 - 响应校验类型、时间戳与 request salt 绑定。特别处理零长度初始 ACK：没有额外 payload tag，后面直接接普通长度帧。
 
-每个 SOCKS CONNECT 建立独立 Muon 连接，第二跳 residual SOCKS5 认证由 mihomo 完成。没有实现 UDP ASSOCIATE，因此规则必须拒绝 UDP。服务器协议升级可能导致不兼容，届时保留失败状态并分析新格式，不能通过回退默认出口掩盖错误。
+Muon UDP 协议采用 Shadowsocks-2022 EIH 变体：客户端数据报由 `server_psk` AES-ECB 加密的 16-byte 独立头（`client_session_id || packet_id`）、`server_psk` AES-ECB 加密的 16-byte 用户身份块（`BLAKE3(user_psk)[:16] XOR 独立头明文`），以及基于 `user_psk + client_session_id` 派生子密钥和 `独立头明文[4:16]` nonce 的 AES-GCM 载荷体（类型 `0`、时间戳、padding、SOCKS 地址、载荷）组成；服务端回包由 `user_psk` AES-ECB 加密的 16-byte 独立头与 AEAD 载荷体（类型 `1`、时间戳、`client_session_id`、padding、源地址、载荷）组成，并带滑动窗口抗重放与最近服务端会话缓存。
+
+每个 SOCKS CONNECT 建立独立 Muon TCP 连接，SOCKS UDP ASSOCIATE 在回环分配本地 UDP 中继并建立独立 Muon UDP 会话；第二跳 residual SOCKS5 的 TCP 控制连接与 UDP 中继均由 mihomo 经 `dialer-proxy` 转发。默认配置仍保持 `udp=False` 并拒绝公网 UDP，需显式传入 `--udp`（或在配置中启用 `udp=True`）开启两跳 UDP 转发。服务器协议升级可能导致不兼容，届时保留失败状态并分析新格式，不能通过回退默认出口掩盖错误。
 
 测试含模拟服务器端 identity/请求校验、AES-128/256、分片、多帧、大载荷、错误 salt/认证 tag 拒绝，以及闲置半握手客户端的 SIGINT/SIGTERM 清理。真实链路验收见 validation.md。
 

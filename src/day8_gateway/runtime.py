@@ -58,7 +58,8 @@ async def serve(payload, cfg, args, ready_fd=None):
     ready = asyncio.Event()
     def make_node(node):
         dial = getattr(args, 'uplink', None)
-        return adapter.Muon(node, dial=dial) if dial else adapter.Muon(node)
+        udp_dial = getattr(dial, 'open_udp', None) if dial else None
+        return adapter.Muon(node, dial=dial, udp_dial=udp_dial) if dial else adapter.Muon(node)
 
     policy = journal = None
     async def rendered(rows):
@@ -259,7 +260,8 @@ async def serve(payload, cfg, args, ready_fd=None):
             if residual.settings(new) == residual.settings(payload):
                 return {'ok': True}
 
-            nodes = config.nodes(new, args.adapter_port)
+            udp_enabled = any(p.get('udp') for p in cfg['proxies'] if p['name'] == config.TRANSPORT)
+            nodes = config.nodes(new, args.adapter_port, udp=udp_enabled)
             extra = [p for p in cfg['proxies'] if p['name'] not in (config.TRANSPORT, config.EGRESS)]
             updated = {**cfg, 'proxies': nodes + extra}
             try:
