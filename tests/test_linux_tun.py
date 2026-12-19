@@ -92,6 +92,7 @@ class LinuxContainerTunTests(unittest.TestCase):
         linux_tun.configure(cfg)
         self.assertTrue(all(p['udp'] for p in cfg['proxies']))
         self.assertNotIn('NETWORK,UDP,REJECT', cfg['rules'])
+        self.assertIn('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT', cfg['rules'])
         self.assertIn(config.bootstrap(base, 'TCP'), cfg['rules'])
         self.assertIn(config.bootstrap(base, 'UDP'), cfg['rules'])
         self.assertEqual(cfg['rules'][-2:], ['MATCH,Day8-native', 'MATCH,REJECT'])
@@ -138,6 +139,7 @@ class LinuxContainerTunTests(unittest.TestCase):
         _, cfg, _, _ = start.call_args.args
         self.assertTrue(all(p['udp'] for p in cfg['proxies']))
         self.assertNotIn('NETWORK,UDP,REJECT', cfg['rules'])
+        self.assertIn('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT', cfg['rules'])
 
     def test_single_app_routing_udp_flag_enables_handoff_listener_udp(self):
         cfg = single_app.routing(fixture(), bytes(32), 17899, udp=True)

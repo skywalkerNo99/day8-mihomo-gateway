@@ -139,6 +139,10 @@ def apply_routes(cfg, payload, adapter_port, rules_dir, udp=False):
     })
     if not udp_enabled:
         rules.append('NETWORK,UDP,REJECT')
+    else:
+        # Block HTTP/3 QUIC (UDP 443) so browsers stay on TCP HTTP/2 instead of
+        # opening bursts of two-hop UDP associations while keeping WebRTC/STUN/TURN UDP open.
+        rules.append('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT')
     if day8_domains:
         rules.extend(f'RULE-SET,day8-domains,{out}' for out in (TRANSPORT, 'REJECT'))
     for name in ('residential-domains', 'apple-ips', 'google-rtc-ips'):
