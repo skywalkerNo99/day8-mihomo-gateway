@@ -58,8 +58,8 @@ class LinuxContainerTunTests(unittest.TestCase):
         domain = cfg['rules'].index('DOMAIN-SUFFIX,cn,DIRECT')
         subnet = cfg['rules'].index('RULE-SET,cn-networks,DIRECT')
         self.assertLess(cfg['rules'].index('NETWORK,UDP,REJECT'), domain)
-        for name in ('residential-domains', 'apple-ips'):
-            suffix = ',no-resolve' if name == 'apple-ips' else ''
+        for name in ('residential-domains', 'apple-ips', 'google-rtc-ips'):
+            suffix = ',no-resolve' if name != 'residential-domains' else ''
             self.assertLess(cfg['rules'].index(f'RULE-SET,{name},REJECT{suffix}'), domain)
         self.assertLess(domain, subnet)
         self.assertLess(subnet, len(cfg['rules']) - 2)

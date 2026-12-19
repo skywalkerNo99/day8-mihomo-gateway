@@ -10,6 +10,7 @@ EGRESS='Residual-egress'
 PHYSICAL_DIRECT = 'Physical-direct'
 DIRECT_DNS = 'https://223.5.5.5/dns-query'
 APPLE_IPS=['17.0.0.0/8','2403:300::/32','2620:149::/32','2a01:b740::/32']
+GOOGLE_RTC_IPS=['74.125.0.0/16','142.250.82.0/24','2001:4860:4864::/48']
 
 def validate(payload):
     if not isinstance(payload,dict)or payload.get('schema')!=1:raise ValueError('Unsupported deployment profile schema.')
@@ -134,13 +135,14 @@ def apply_routes(cfg, payload, adapter_port, rules_dir, udp=False):
     cfg['rule-providers'].update({
         'residential-domains': {'type': 'inline', 'behavior': 'domain', 'payload': domains},
         'apple-ips': {'type': 'inline', 'behavior': 'ipcidr', 'payload': APPLE_IPS},
+        'google-rtc-ips': {'type': 'inline', 'behavior': 'ipcidr', 'payload': GOOGLE_RTC_IPS},
     })
     if not udp_enabled:
         rules.append('NETWORK,UDP,REJECT')
     if day8_domains:
         rules.extend(f'RULE-SET,day8-domains,{out}' for out in (TRANSPORT, 'REJECT'))
-    for name in ('residential-domains', 'apple-ips'):
-        suffix = ',no-resolve' if name == 'apple-ips' else ''
+    for name in ('residential-domains', 'apple-ips', 'google-rtc-ips'):
+        suffix = ',no-resolve' if name != 'residential-domains' else ''
         rules.extend(f'RULE-SET,{name},{out}{suffix}' for out in (EGRESS, 'REJECT'))
     cfg['rules'] = [*rules, f'MATCH,{TRANSPORT}', 'MATCH,REJECT']
     cfg['mode'] = 'rule'
