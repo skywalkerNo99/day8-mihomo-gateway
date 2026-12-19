@@ -58,6 +58,7 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(capture['dns']['enhanced-mode'], 'normal')
         self.assertEqual(capture['dns']['nameserver'], [f'127.0.0.1:{single_app.DNS_PORT}'])
         self.assertTrue(capture['tun']['auto-route'])
+        self.assertEqual(capture['tun']['mtu'], 1350)
         self.assertTrue(gateway['udp'])
         self.assertFalse(routing['tun']['enable'])
         self.assertTrue(routing['ipv6'])

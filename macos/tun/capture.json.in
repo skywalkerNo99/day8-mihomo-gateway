@@ -2,7 +2,7 @@
   "mode": "rule", "log-level": "warning", "allow-lan": false,
   "profile": {"store-fake-ip": false},
   "mixed-port": 7890, "bind-address": "127.0.0.1", "ipv6": true,
-  "tun": {"enable": true, "device": "utun63", "stack": "system", "auto-route": true,
+  "tun": {"enable": true, "device": "utun63", "stack": "system", "mtu": 1350, "auto-route": true,
           "auto-detect-interface": true, "dns-hijack": ["any:53","tcp://any:53"],
           "inet4-address": ["198.18.0.1/30"], "inet6-address": ["fdfe:dcba:9876::1/126"]},
   "dns": {"enable": true, "ipv6": false, "enhanced-mode": "normal",

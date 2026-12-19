@@ -12,7 +12,7 @@ TUN_DEVICE = 'day8tun0'
 
 
 def configure(cfg):
-    cfg['tun'].update(enable=True, device=TUN_DEVICE)
+    cfg['tun'].update(enable=True, device=TUN_DEVICE, mtu=1350)
     cfg['dns']['listen'] = '127.0.0.1:1053'
     cfg['rule-providers']['cn-networks'] = config.mainland_provider()
     cfg['rules'][-2:-2] = config.mainland_rules('DIRECT')
