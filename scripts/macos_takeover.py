@@ -72,7 +72,7 @@ def check_ports(include_adapter=None):
     if 'utun63' in subprocess.check_output(['/sbin/ifconfig', '-l'], text=True).split():
         raise RuntimeError('utun63 already in use.')
     with ExitStack() as stack:
-        ports = [single_app.PORT, single_app.CONTROLLER, single_app.HANDOFF]
+        ports = [single_app.PORT, single_app.CONTROLLER, single_app.HANDOFF, single_app.DNS_PORT]
         if include_adapter is not None:
             ports.append(include_adapter)
         for port in ports:

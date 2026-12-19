@@ -10,6 +10,7 @@ from . import catalog, config
 PORT = 17890
 CONTROLLER = 17891
 HANDOFF = 17892
+DNS_PORT = 17893
 
 
 def link_key(key):
@@ -22,6 +23,10 @@ def routing(payload, key, adapter_port, udp=False):
     # mainland CDN servers selected directly by apps like WeChat) to dial out
     # while keeping dns.ipv6=False so domain lookups stay IPv4.
     cfg['ipv6'] = True
+    # Own the single Fake-IP table in the user routing core so UDP handoff from
+    # the root capture core preserves domain routing for non-443 ports (e.g. STUN).
+    cfg['profile'] = {'store-fake-ip': True}
+    cfg['dns'].update({'listen': f'127.0.0.1:{DNS_PORT}', 'fake-ip-range': '198.18.0.1/16'})
     # Use SNI/Host for policy without replacing an application's chosen CDN IP.
     cfg['sniffer']['override-destination'] = False
     cfg['log-level'] = 'info'

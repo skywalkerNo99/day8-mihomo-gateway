@@ -97,7 +97,11 @@ update-tun)
     tries=0
     while [ "$tries" -lt 100 ]; do
         current=$(pid_of_core)
-        if [ -n "$current" ] && [ "$current" != "$previous" ]; then exit 0; fi
+        if [ -n "$current" ] && [ "$current" != "$previous" ]; then
+            /usr/bin/dscacheutil -flushcache
+            /usr/bin/killall -HUP mDNSResponder || true
+            exit 0
+        fi
         tries=$((tries+1))
         sleep .25
     done
@@ -125,7 +129,11 @@ restart)
     tries=0
     while [ "$tries" -lt 100 ]; do
         current=$(pid_of_core)
-        if [ -n "$current" ] && [ "$current" != "$previous" ]; then exit 0; fi
+        if [ -n "$current" ] && [ "$current" != "$previous" ]; then
+            /usr/bin/dscacheutil -flushcache
+            /usr/bin/killall -HUP mDNSResponder || true
+            exit 0
+        fi
         tries=$((tries+1))
         sleep .25
     done
