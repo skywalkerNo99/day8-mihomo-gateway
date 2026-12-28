@@ -15,8 +15,8 @@ prepare)
     src=$(cd "$(dirname "$0")" && pwd)
     [ ! -e "$base" ] && [ ! -L "$base" ] && [ ! -e "$job" ] || { echo "TUN installation already exists."; exit 1; }
     case "$(uname -m)" in
-        arm64) digest=3615d13fbddd8b8e752f95f492c8887ba629671457fbe55ba80d523d6e2e03c3 ;;
-        x86_64) digest=5e71b3dff12af523858da02cc2b7e872a84c657554431766b4b3c61774e9f06d ;;
+        arm64) digest=49ef7ee8877093f645c1c3b233af7846411591fca2c02c95e9626ae558536acb ;;
+        x86_64) digest=d6a4947b68651be583b503eac1e7bd1f5e3e735e338c373738c6673a423cac95 ;;
         *) exit 2 ;;
     esac
     read -r key

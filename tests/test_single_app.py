@@ -76,6 +76,13 @@ class CaptureTests(unittest.TestCase):
         self.assertIn('block drop out quick on ! ' + device + ' proto udp', pf)
         self.assertLess(pf.index('<day8_udp_allow>'), pf.index('day8-public-udp'))
 
+    def test_admin_mihomo_checksums_match_lockfile(self):
+        root = Path(__file__).resolve().parents[1]
+        lock = json.loads((root / 'scripts/mihomo-lock.json').read_text())['platforms']
+        admin = (root / 'macos/tun/admin.sh').read_text()
+        self.assertIn(f"arm64) digest={lock['darwin-arm64']['sha256']} ;;", admin)
+        self.assertIn(f"x86_64) digest={lock['darwin-amd64']['sha256']} ;;", admin)
+
 
 class RuntimeModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_adapter_only_runtime_is_rejected(self):
