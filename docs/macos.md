@@ -115,10 +115,11 @@ iPad 的 Shadowrocket 添加 SOCKS5 节点：地址填写 Mac 的当前局域网
 ./gateway monitor --once
 ./gateway verify
 ./gateway macos upgrade
+./gateway macos upgrade-tun
 scripts/build-macos-app.sh
 ```
 
-升级同时更新代码、规则和登录服务参数；重新打开管理窗口以加载新版本。基础 vault、Python 环境或系统核心需要更换时，先回退并卸载，再安装。用户服务日志位于当前用户的 `Library/Application Support/Day8Gateway/service.log`；不要提交日志或原始诊断。
+`./gateway macos upgrade` 更新用户登录服务的代码、规则和 launchd 参数；`./gateway macos upgrade-tun` 会按 `scripts/mihomo-lock.json` 校验 SHA-256，原子更新系统 TUN 的 `mihomo` 二进制、捕获配置和 PF Day8 UDP 白名单，重启或系统验收失败时自动回滚至升级前快照；重新打开管理窗口以加载新版本。基础 vault 或 Python 环境需要更换时，先回退并卸载，再安装。用户服务日志位于当前用户的 `Library/Application Support/Day8Gateway/service.log`；不要提交日志或原始诊断。
 
 ```sh
 ./gateway macos remove
