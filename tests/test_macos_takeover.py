@@ -121,3 +121,56 @@ class UpgradeTests(unittest.TestCase):
             for name in ('src', 'rules'):
                 self.assertEqual((support/name/'version').read_text(), 'old')
             self.assertEqual(job.read_bytes(), b'original launch job')
+
+
+class UpgradeTunTests(unittest.TestCase):
+    def test_upgrade_tun_commits_after_acceptance_and_cleans_allowlist(self):
+        captured = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / 'single-tun.gz'
+            pkg.write_bytes(b'archive')
+
+            def fake_admin(action, *args, key=None, output=False):
+                captured.setdefault('calls', []).append((action, args, key))
+                if action == 'update-tun':
+                    captured['allow_path'] = args[0]
+
+            with (patch.object(takeover, 'HOME', root),
+                  patch.object(takeover, 'unlocked', return_value=({'day8': {'server': '192.0.2.10'}}, bytes(32))),
+                  patch.object(takeover, 'archive', return_value=pkg),
+                  patch.object(takeover, 'day8_udp_ips', return_value=['192.0.2.10']),
+                  patch.object(takeover, 'admin', side_effect=fake_admin),
+                  patch.object(takeover, 'accept') as accept):
+                takeover.upgrade_tun()
+            accept.assert_called_once()
+            actions = [call[0] for call in captured['calls']]
+            self.assertEqual(actions, ['update-tun', 'commit-tun'])
+            self.assertEqual(captured['calls'][0][1][1], pkg)
+            self.assertNotIn('rollback-tun', actions)
+            self.assertFalse(captured['allow_path'].exists())
+
+    def test_upgrade_tun_rolls_back_when_acceptance_fails(self):
+        captured = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / 'single-tun.gz'
+            pkg.write_bytes(b'archive')
+
+            def fake_admin(action, *args, key=None, output=False):
+                captured.setdefault('calls', []).append((action, args, key))
+                if action == 'update-tun':
+                    captured['allow_path'] = args[0]
+
+            with (patch.object(takeover, 'HOME', root),
+                  patch.object(takeover, 'unlocked', return_value=({'day8': {'server': '192.0.2.10'}}, bytes(32))),
+                  patch.object(takeover, 'archive', return_value=pkg),
+                  patch.object(takeover, 'day8_udp_ips', return_value=['192.0.2.10']),
+                  patch.object(takeover, 'admin', side_effect=fake_admin),
+                  patch.object(takeover, 'accept', side_effect=RuntimeError('accept failed'))):
+                with self.assertRaises(RuntimeError):
+                    takeover.upgrade_tun()
+            actions = [call[0] for call in captured['calls']]
+            self.assertEqual(actions, ['update-tun', 'rollback-tun'])
+            self.assertNotIn('commit-tun', actions)
+            self.assertFalse(captured['allow_path'].exists())

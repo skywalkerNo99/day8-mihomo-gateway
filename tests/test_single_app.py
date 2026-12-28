@@ -1,6 +1,7 @@
 import json
 import plistlib
 from pathlib import Path
+import subprocess
 import unittest
 import asyncio
 import tempfile
@@ -82,6 +83,15 @@ class CaptureTests(unittest.TestCase):
         admin = (root / 'macos/tun/admin.sh').read_text()
         self.assertIn(f"arm64) digest={lock['darwin-arm64']['sha256']} ;;", admin)
         self.assertIn(f"x86_64) digest={lock['darwin-amd64']['sha256']} ;;", admin)
+
+    def test_admin_script_syntax_and_rollback_actions(self):
+        root = Path(__file__).resolve().parents[1]
+        script = root / 'macos/tun/admin.sh'
+        subprocess.run(['sh', '-n', str(script)], check=True)
+        text = script.read_text()
+        for token in ('set_mihomo_digest()', 'update-tun)', 'rollback-tun)', 'commit-tun)'):
+            self.assertIn(token, text)
+        self.assertGreaterEqual(text.count('set_mihomo_digest'), 3)
 
 
 class RuntimeModeTests(unittest.IsolatedAsyncioTestCase):

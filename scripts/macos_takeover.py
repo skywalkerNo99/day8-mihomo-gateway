@@ -133,17 +133,23 @@ def day8_udp_ips(payload, vault_key):
 def upgrade_tun():
     payload, vault_key = unlocked()
     key = single_app.link_key(vault_key)
+    pkg = archive()
     ips = day8_udp_ips(payload, vault_key)
     with tempfile.NamedTemporaryFile('w', dir=HOME, prefix='.day8-udp-allow-', delete=False) as f:
         allow_path = Path(f.name)
         os.chmod(allow_path, 0o600)
         f.write('\n'.join(ips) + ('\n' if ips else ''))
     try:
-        admin('update-tun', allow_path, key=key)
+        admin('update-tun', allow_path, pkg, key=key)
     finally:
         allow_path.unlink(missing_ok=True)
-    accept()
-    print('Updated system TUN capture config and PF Day8 UDP allowlist.', flush=True)
+    try:
+        accept()
+    except BaseException:
+        admin('rollback-tun')
+        raise
+    admin('commit-tun')
+    print('Updated system TUN binary, capture config, and PF Day8 UDP allowlist.', flush=True)
 
 
 def install_binary(package):
