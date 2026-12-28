@@ -83,7 +83,7 @@ async def serve(payload, cfg, args, ready_fd=None):
     update_lock = asyncio.Lock()
     child = None
     listener = None
-    monitor = uplink_monitor = usage_monitor = None
+    monitor = uplink_monitor = usage_monitor = health_task = None
     socket_path = local / 'control.sock'
     restarts = 0
     hidden_upstreams = {payload['day8']['server'], payload['residual']['server'], payload['expected_exit_ip']}
@@ -164,6 +164,11 @@ async def serve(payload, cfg, args, ready_fd=None):
     def endpoint():
         return f'http://127.0.0.1:{args.controller_port}', cfg['secret']
 
+    health_monitor = None
+    if physical:
+        health_monitor = metrics.HealthMonitor(endpoint)
+        health_monitor.paused = routing_mode == 'direct'
+
     async def apply_config(settings):
         await asyncio.to_thread(controller.apply, *endpoint(), effective(settings, routing_mode))
 
@@ -176,6 +181,8 @@ async def serve(payload, cfg, args, ready_fd=None):
                 return {'ok': True, 'routingMode': routing_mode}
             if probes is not None and mode == 'direct':
                 await probes.pause(True)
+            if health_monitor is not None and mode == 'direct':
+                await health_monitor.pause(True)
             try:
                 await asyncio.to_thread(controller.apply, *endpoint(), effective(cfg, mode))
                 # Drop sockets still using the previous routing policy.
@@ -188,10 +195,14 @@ async def serve(payload, cfg, args, ready_fd=None):
                     stop.set()
                 if probes is not None:
                     await probes.pause(routing_mode == 'direct')
+                if health_monitor is not None:
+                    await health_monitor.pause(routing_mode == 'direct')
                 raise
             routing_mode = mode
             if probes is not None and mode == 'day8':
                 await probes.pause(False)
+            if health_monitor is not None and mode == 'day8':
+                await health_monitor.pause(False)
             return {'ok': True, 'routingMode': routing_mode}
 
     async def watch_direct_interface():
@@ -241,6 +252,8 @@ async def serve(payload, cfg, args, ready_fd=None):
                     except Exception:
                         stop.set()
                 raise
+        if health_monitor is not None:
+            health_monitor.trigger()
         return {'ok': True}
 
     async def save_residual(edit):
@@ -280,6 +293,8 @@ async def serve(payload, cfg, args, ready_fd=None):
             cfg.update(updated)
             payload.update(residual.settings(new))
             hidden_upstreams.update((payload['residual']['server'], payload['expected_exit_ip']))
+            if health_monitor is not None:
+                health_monitor.trigger()
             return {'ok': True}
 
     async def connection(reader, writer):
@@ -360,9 +375,23 @@ async def serve(payload, cfg, args, ready_fd=None):
                         cfg.update(parts)
                         result = policy.snapshot()
             elif command == 'health':
-                async with update_lock:
-                    result = await asyncio.to_thread(metrics.snapshot, *endpoint(), probe_routes=routing_mode == 'day8')
-                    result['routingMode'] = routing_mode
+                if health_monitor is not None:
+                    result = await health_monitor.probe_now(routing_mode)
+                else:
+                    async with update_lock:
+                        result = await asyncio.to_thread(metrics.snapshot, *endpoint(), probe_routes=routing_mode == 'day8')
+                        result['routingMode'] = routing_mode
+            elif command == 'health-status':
+                if health_monitor is not None:
+                    if routing_mode == 'direct':
+                        with contextlib.suppress(OSError, ValueError, KeyError):
+                            snap = await asyncio.to_thread(metrics.snapshot, *endpoint(), probe_routes=False)
+                            health_monitor._record(snap, probe_routes=False)
+                    result = health_monitor.status(routing_mode)
+                else:
+                    async with update_lock:
+                        result = await asyncio.to_thread(metrics.snapshot, *endpoint(), probe_routes=routing_mode == 'day8')
+                        result['routingMode'] = routing_mode
             elif command == 'apply-node' and hasattr(args, 'update_key'):
                 result = await apply_node(message['packet'])
             elif command == 'stop':
@@ -405,6 +434,8 @@ async def serve(payload, cfg, args, ready_fd=None):
             monitor = asyncio.create_task(watch())
             if ledger is not None:
                 usage_monitor = asyncio.create_task(ledger.run(*endpoint(), hidden_upstreams))
+            if health_monitor is not None:
+                health_task = asyncio.create_task(health_monitor.run(lambda: routing_mode))
         if policy is not None:
             uplink_monitor = asyncio.create_task(watch_direct_interface())
         if socket_path.exists():
@@ -434,6 +465,9 @@ async def serve(payload, cfg, args, ready_fd=None):
         if usage_monitor:
             usage_monitor.cancel()
             await asyncio.gather(usage_monitor, return_exceptions=True)
+        if health_task:
+            health_task.cancel()
+            await asyncio.gather(health_task, return_exceptions=True)
         if listener:
             listener.close()
             await listener.wait_closed()

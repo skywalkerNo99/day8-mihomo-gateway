@@ -26,9 +26,13 @@ struct Reply: Decodable {
     var measuredAt: Double?
     var origin: String?
     var probeFailed: Bool?
-    struct Probe: Decodable { let online: Bool; let ms: Int? }
+    struct Probe: Decodable { let online: Bool; let ms: Int?; let failures: Int? }
     var ok: Bool
     var nodes: [String: Probe]?
+    var checkedAt: Double?
+    var degraded: Bool?
+    var degradedNodes: [String]?
+    var degradedSince: Double?
     var connections: Int?
     var systemTunnel: String?
     var upload: Int?
@@ -98,6 +102,9 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
     @Published var probeFailed = false
     @Published var snapshot: Reply?
     @Published var checked: Date?
+    @Published var serviceReachable = true
+    @Published var degradedNodes = [String]()
+    @Published var degradedSince: Date?
     @Published var busy = false
     @Published var checking = false
     @Published var changingRouting = false
@@ -110,6 +117,13 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
     var identities = [String: String]()
     var listedContext = ""
     @Published var history = [String: [Int?]]()
+    private var monitorTask: Task<Void, Never>?
+    private var lastSampleAt: Double?
+
+    var isDirectMode: Bool { routingMode == "direct" }
+    var isDay8Degraded: Bool { !isDirectMode && degradedNodes.contains("Day8-native") }
+    var isResidualDegraded: Bool { !isDirectMode && degradedNodes.contains("Residual-egress") }
+    var hasAlert: Bool { !serviceReachable || (!isDirectMode && !degradedNodes.isEmpty) }
 
     var visibleRoutes: [Route] {
         guard let official else { return savedRoutes }
@@ -182,20 +196,58 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
         } catch { routeMessage = "管理服务未响应，请检查后台服务。" }
     }
 
-    func refresh() async {
-        guard !checking else { return }
-        checking = true
-        defer { checking = false }
-        snapshot = try? await runBridge(["health"])
-        if !changingRouting, let mode = snapshot?.routingMode { routingMode = mode }
-        checked = Date()
-        guard let nodes = snapshot?.nodes else { return }
+    private func applyHealth(_ reply: Reply?) {
+        guard let reply, reply.ok else {
+            serviceReachable = false
+            return
+        }
+        serviceReachable = true
+        snapshot = reply
+        if !changingRouting, let mode = reply.routingMode { routingMode = mode }
+        degradedNodes = reply.degradedNodes ?? []
+        degradedSince = reply.degradedSince.map(Date.init(timeIntervalSince1970:))
+        let isNewSample: Bool
+        if let ts = reply.checkedAt {
+            checked = Date(timeIntervalSince1970: ts)
+            isNewSample = lastSampleAt != ts
+            lastSampleAt = ts
+        } else {
+            checked = Date()
+            isNewSample = true
+        }
+        guard isNewSample, let nodes = reply.nodes else { return }
         for name in ["Day8-native", "Residual-egress"] {
             var samples = history[name] ?? []
             guard let probe = nodes[name] else { continue }
             samples.append(probe.ms)
             history[name] = Array(samples.suffix(20))
         }
+    }
+
+    func pollHealthStatus() async {
+        let reply = try? await runBridge(["health-status"])
+        applyHealth(reply)
+    }
+
+    func startBackgroundMonitor() {
+        guard monitorTask == nil else { return }
+        monitorTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.pollHealthStatus()
+            await self.readRoutes()
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+                await self.pollHealthStatus()
+            }
+        }
+    }
+
+    func refresh() async {
+        guard !checking else { return }
+        checking = true
+        defer { checking = false }
+        let reply = try? await runBridge(["health"])
+        applyHealth(reply)
     }
 
     func setRoutingMode(_ mode: String) async {
@@ -208,6 +260,9 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
             exitStatus = "尚未核验"
             snapshot = nil
             checked = nil
+            degradedNodes = []
+            degradedSince = nil
+            lastSampleAt = nil
             history.removeAll()
         } else {
             routingError = "切换失败，请检查网关后台服务。"
@@ -580,6 +635,19 @@ private struct Panel: View {
                     Label(device == "utun63" ? "整机 TUN 已接管 · " + device : "整机路由待检查 · " + device,
                           systemImage: device == "utun63" ? "network" : "exclamationmark.triangle")
                 }
+                if !model.serviceReachable {
+                    Label("后台网关服务未响应，请检查登录服务 io.day8gateway.macos。",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                } else if model.isDay8Degraded {
+                    Label("Day8 第一跳连续探测失败，代理与住宅出口均受影响。",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                } else if model.isResidualDegraded {
+                    Label("住宅出口连续探测失败，Google / OpenAI / Apple 等住宅规则域名将受影响；Day8 第一跳正常。",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                }
                 if model.routingMode == "direct" {
                     Label("所有 TCP 使用本地出口，Day8 测速已暂停。", systemImage: "arrow.turn.up.right")
                 } else {
@@ -686,11 +754,9 @@ private struct Panel: View {
             }
         }
         .task {
-            if let reply = try? await runBridge(["routing-mode"]), !model.changingRouting {
-                model.routingMode = reply.routingMode
-            }
+            model.startBackgroundMonitor()
             while !Task.isCancelled {
-                if tab == 0 { await model.refresh() }
+                if tab == 0 { await model.pollHealthStatus() }
                 if tab == 0 || tab == 3 { await model.readRoutes() }
                 do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
             }
@@ -738,16 +804,96 @@ private func menuBarIcon() -> NSImage {
     return image
 }
 
+private enum LoginAutoStart {
+    static let label = "io.day8gateway.console"
+    static let configuredKey = "loginAutoStartConfigured"
+
+    static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+
+    static var executablePath: String {
+        Bundle.main.executableURL?.path ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Applications/Day8 Gateway.app/Contents/MacOS/Day8Console").path
+    }
+
+    @discardableResult
+    private static func runLaunchctl(_ arguments: [String]) -> Int32 {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        process.arguments = arguments
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus
+        } catch {
+            return -1
+        }
+    }
+
+    static func isEnabled() -> Bool {
+        guard let data = try? Data(contentsOf: plistURL),
+              let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return false }
+        return (dict["Label"] as? String) == label && (dict["RunAtLoad"] as? Bool) == true
+    }
+
+    static func setEnabled(_ enabled: Bool) throws {
+        let target = "gui/\(getuid())/\(label)"
+        if enabled {
+            let dir = plistURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "Label": label,
+                "ProgramArguments": [executablePath, "--background"],
+                "RunAtLoad": true,
+                "KeepAlive": false,
+                "LimitLoadToSessionType": "Aqua",
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: plistURL, options: .atomic)
+            chmod(plistURL.path, 0o600)
+            runLaunchctl(["enable", target])
+        } else {
+            runLaunchctl(["bootout", target])
+            runLaunchctl(["disable", target])
+            if FileManager.default.fileExists(atPath: plistURL.path) {
+                try FileManager.default.removeItem(at: plistURL)
+            }
+        }
+    }
+
+    static func ensureDefaultOnFirstRun() -> Bool {
+        if !UserDefaults.standard.bool(forKey: configuredKey) {
+            if !isEnabled() {
+                try? setEnabled(true)
+            }
+            UserDefaults.standard.set(true, forKey: configuredKey)
+        }
+        return isEnabled()
+    }
+}
+
 @MainActor private final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
     static let hideDockKey = "alwaysHideDockIcon"
     @Published var alwaysHideDockIcon = UserDefaults.standard.bool(forKey: hideDockKey)
+    @Published var launchAtLogin: Bool
+    @Published var launchAtLoginError = ""
     var reopenAction: (() -> Void)?
     private var closeObserver: NSObjectProtocol?
+    private var windowShowObserver: NSObjectProtocol?
+    private var suppressInitialWindow = CommandLine.arguments.contains("--background")
+
+    var isSuppressingInitialWindow: Bool { suppressInitialWindow }
 
     override init() {
         // Keep the status item visible on the right side of notched MacBook menu bars
         // unless the user has explicitly repositioned it via Command-drag.
         UserDefaults.standard.register(defaults: ["NSStatusItem Preferred Position Item-0": 350.0])
+        self.launchAtLogin = LoginAutoStart.ensureDefaultOnFirstRun()
         super.init()
     }
 
@@ -761,9 +907,45 @@ private func menuBarIcon() -> NSImage {
         mainWindows().contains { $0 !== closing && $0.isVisible }
     }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        if alwaysHideDockIcon {
+    func hideIfSuppressed() {
+        guard suppressInitialWindow else { return }
+        for window in mainWindows() {
+            window.orderOut(nil)
+            window.close()
+        }
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if suppressInitialWindow || alwaysHideDockIcon {
             NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if alwaysHideDockIcon || suppressInitialWindow {
+            NSApp.setActivationPolicy(.accessory)
+        }
+        if suppressInitialWindow {
+            hideIfSuppressed()
+            windowShowObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let window = note.object as? NSWindow
+                Task { @MainActor [weak self] in
+                    guard let self, self.suppressInitialWindow, let window,
+                          window.styleMask.contains(.titled), window.level == .normal,
+                          window.sheetParent == nil, !(window is NSPanel) else { return }
+                    window.orderOut(nil)
+                    window.close()
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.hideIfSuppressed()
+            }
         }
         closeObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willCloseNotification,
@@ -786,6 +968,10 @@ private func menuBarIcon() -> NSImage {
             NotificationCenter.default.removeObserver(closeObserver)
             self.closeObserver = nil
         }
+        if let windowShowObserver {
+            NotificationCenter.default.removeObserver(windowShowObserver)
+            self.windowShowObserver = nil
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -800,6 +986,11 @@ private func menuBarIcon() -> NSImage {
     }
 
     func showWindow(using openWindow: OpenWindowAction) {
+        suppressInitialWindow = false
+        if let windowShowObserver {
+            NotificationCenter.default.removeObserver(windowShowObserver)
+            self.windowShowObserver = nil
+        }
         if !alwaysHideDockIcon {
             NSApp.setActivationPolicy(.regular)
         }
@@ -829,32 +1020,95 @@ private func menuBarIcon() -> NSImage {
             NSApp.setActivationPolicy(hasVisibleMainWindow() ? .regular : .accessory)
         }
     }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginError = ""
+        do {
+            try LoginAutoStart.setEnabled(enabled)
+            launchAtLogin = LoginAutoStart.isEnabled()
+        } catch {
+            launchAtLogin = LoginAutoStart.isEnabled()
+            launchAtLoginError = enabled ? "启用开机自启失败。" : "关闭开机自启失败。"
+        }
+    }
 }
 
 @main struct Day8Console: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @Environment(\.openWindow) private var openWindow
-    @StateObject private var model = Dashboard()
+    @StateObject private var model: Dashboard
+
+    init() {
+        let dashboard = Dashboard()
+        _model = StateObject(wrappedValue: dashboard)
+        Task { @MainActor in
+            dashboard.startBackgroundMonitor()
+        }
+    }
+
+    @ViewBuilder private var menuStatusSection: some View {
+        if !model.serviceReachable {
+            Text("⚠ 后台网关服务未响应")
+        } else if model.isDirectMode {
+            Text("全局直连中（Day8 分流已暂停）")
+        } else if model.isDay8Degraded {
+            Text("⚠ Day8 第一跳异常（代理流量受影响）")
+            if let fails = model.snapshot?.nodes?["Day8-native"]?.failures {
+                Text("连续失败 \(fails) 次")
+            }
+        } else if model.isResidualDegraded {
+            Text("⚠ 住宅出口异常（Google / OpenAI / Apple 受影响）")
+            if let ms = model.snapshot?.nodes?["Day8-native"]?.ms {
+                Text("Day8 第一跳正常 · \(ms) ms")
+            } else {
+                Text("Day8 第一跳正常")
+            }
+        } else if let nodes = model.snapshot?.nodes, !nodes.isEmpty {
+            let d = nodes["Day8-native"]?.ms.map { "\($0) ms" } ?? "异常"
+            let r = nodes["Residual-egress"]?.ms.map { "\($0) ms" } ?? "异常"
+            Text("Day8 正常 (\(d)) · 住宅正常 (\(r))")
+        } else {
+            Text("正在探测网关状态…")
+        }
+        Button("立即重新探测") { Task { await model.refresh() } }
+            .disabled(model.checking)
+    }
+
     var body: some Scene {
         Window("Day8 Gateway", id: "gateway") {
             Panel(model: model) {
                 delegate.hideToBackground()
             }
             .onAppear {
+                model.startBackgroundMonitor()
                 delegate.reopenAction = { [openWindow, delegate] in
                     delegate.showWindow(using: openWindow)
                 }
-                if !delegate.alwaysHideDockIcon {
+                if delegate.isSuppressingInitialWindow {
+                    delegate.hideIfSuppressed()
+                    DispatchQueue.main.async {
+                        delegate.hideIfSuppressed()
+                    }
+                } else if !delegate.alwaysHideDockIcon {
                     NSApp.setActivationPolicy(.regular)
                 }
             }
         }
         MenuBarExtra {
+            menuStatusSection
+            Divider()
             Button("打开管理窗口") {
                 delegate.showWindow(using: openWindow)
             }
             Button("关闭窗口，仅留后台常驻") {
                 delegate.hideToBackground()
+            }
+            Toggle("登录时自动启动", isOn: Binding(
+                get: { delegate.launchAtLogin },
+                set: { delegate.setLaunchAtLogin($0) }
+            ))
+            if !delegate.launchAtLoginError.isEmpty {
+                Text(delegate.launchAtLoginError)
             }
             Toggle("始终隐藏程序坞图标", isOn: Binding(
                 get: { delegate.alwaysHideDockIcon },
@@ -869,8 +1123,16 @@ private func menuBarIcon() -> NSImage {
             Divider()
             Button("退出管理界面（网关继续运行）") { NSApp.terminate(nil) }
         } label: {
-            Image(nsImage: menuBarIcon())
-                .accessibilityLabel("Day8 Gateway")
+            if model.hasAlert {
+                HStack(spacing: 2) {
+                    Image(nsImage: menuBarIcon())
+                    Image(systemName: "exclamationmark.triangle.fill")
+                }
+                .accessibilityLabel("Day8 Gateway 异常")
+            } else {
+                Image(nsImage: menuBarIcon())
+                    .accessibilityLabel("Day8 Gateway")
+            }
         }
     }
 }

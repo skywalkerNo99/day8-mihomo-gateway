@@ -99,8 +99,8 @@ def main(args):
                 return result
         active = runtime.control(ROOT, 'status')['route_token']
         return {'ok': True, **catalog.summary(entries, key, active)}
-    if action == 'health':
-        result = runtime.control(ROOT, 'health')
+    if action in ('health', 'health-status'):
+        result = runtime.control(ROOT, action)
         from .tun_verify import interface
         result['systemTunnel'] = interface('1.1.1.1')
         return result

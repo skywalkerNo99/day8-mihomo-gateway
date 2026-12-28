@@ -21,6 +21,10 @@ SUPPORT = HOME / 'Library/Application Support/Day8Gateway'
 JOB = HOME / 'Library/LaunchAgents' / (svc.LABEL + '.plist')
 DOMAIN = f'gui/{os.getuid()}'
 TARGET = DOMAIN + '/' + svc.LABEL
+CONSOLE_LABEL = 'io.day8gateway.console'
+CONSOLE_JOB = HOME / 'Library/LaunchAgents' / (CONSOLE_LABEL + '.plist')
+CONSOLE_TARGET = DOMAIN + '/' + CONSOLE_LABEL
+CONSOLE_APP = HOME / 'Applications/Day8 Gateway.app/Contents/MacOS/Day8Console'
 STATE = SUPPORT / 'installation.json'
 
 
@@ -62,6 +66,18 @@ def agent_job(adapter_port):
             'WorkingDirectory': str(SUPPORT), 'RunAtLoad': True, 'KeepAlive': True,
             'ThrottleInterval': 5, 'Umask': 0o077,
             'StandardErrorPath': str(SUPPORT / 'service.log')}
+
+
+def console_job(binary=None):
+    return {'Label': CONSOLE_LABEL,
+            'ProgramArguments': [str(binary or CONSOLE_APP), '--background'],
+            'RunAtLoad': True, 'KeepAlive': False,
+            'LimitLoadToSessionType': 'Aqua'}
+
+
+def stop_console_agent():
+    ctl('bootout', CONSOLE_TARGET, check=False)
+    CONSOLE_JOB.unlink(missing_ok=True)
 
 
 def install_catalog():
@@ -120,6 +136,9 @@ def install(args):
             stop_agent()
             ctl('disable', TARGET, check=False)
         raise
+    if CONSOLE_APP.is_file() and not CONSOLE_JOB.exists():
+        atomic(CONSOLE_JOB, plistlib.dumps(console_job()))
+        ctl('enable', CONSOLE_TARGET, check=False)
     print('Installed single-app TUN; system routing and ChatGPT exit verified.')
 
 
@@ -132,6 +151,7 @@ def remove(args):
     settings = json.loads(STATE.read_text())
     if settings.get('schema') != 2:
         raise SystemExit('Migrate the legacy installation before removing it.')
+    stop_console_agent()
     stop_agent()
     JOB.unlink(missing_ok=True)
     STATE.unlink()
