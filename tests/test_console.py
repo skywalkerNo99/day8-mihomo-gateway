@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timedelta
 import os
 import time
@@ -91,3 +92,88 @@ class ConsoleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 desktop.send_packet('default', 'other', 'test')
             self.assertEqual(docker.call_count, 1)
+
+    def test_desktop_health_status_includes_system_tunnel(self):
+        with (patch.object(desktop.runtime, 'control', return_value={'ok': True, 'degraded': False}) as control,
+              patch('day8_gateway.tun_verify.interface', return_value='utun63')):
+            result = desktop.main(['health-status'])
+        control.assert_called_once_with(desktop.ROOT, 'health-status')
+        self.assertEqual(result['systemTunnel'], 'utun63')
+
+
+class HealthMonitorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_debounce_degradation_and_recovery(self):
+        responses = [
+            {'ok': True, 'nodes': {'Day8-native': {'online': True, 'ms': 120}, 'Residual-egress': {'online': False, 'ms': None}}, 'connections': 5, 'upload': 10, 'download': 20},
+            {'ok': True, 'nodes': {'Day8-native': {'online': True, 'ms': 130}, 'Residual-egress': {'online': False, 'ms': None}}, 'connections': 6, 'upload': 12, 'download': 24},
+            {'ok': True, 'nodes': {'Day8-native': {'online': True, 'ms': 110}, 'Residual-egress': {'online': True, 'ms': 450}}, 'connections': 4, 'upload': 15, 'download': 30},
+        ]
+        hm = monitor.HealthMonitor(lambda: ('http://127.0.0.1:17891', 'secret'))
+        with patch.object(monitor, 'snapshot', side_effect=responses):
+            first = await hm.probe_now('day8')
+            self.assertFalse(first['degraded'])
+            self.assertEqual(first['degradedNodes'], [])
+            self.assertIsNone(first['degradedSince'])
+            self.assertEqual(first['nodes']['Residual-egress']['failures'], 1)
+
+            second = await hm.probe_now('day8')
+            self.assertTrue(second['degraded'])
+            self.assertEqual(second['degradedNodes'], ['Residual-egress'])
+            self.assertIsNotNone(second['degradedSince'])
+            self.assertEqual(second['nodes']['Residual-egress']['failures'], 2)
+
+            third = await hm.probe_now('day8')
+            self.assertFalse(third['degraded'])
+            self.assertEqual(third['degradedNodes'], [])
+            self.assertIsNone(third['degradedSince'])
+            self.assertEqual(third['nodes']['Residual-egress']['failures'], 0)
+            self.assertEqual(third['nodes']['Residual-egress']['ms'], 450)
+
+    async def test_pause_clears_degraded_state_and_skips_probes(self):
+        hm = monitor.HealthMonitor(lambda: ('http://127.0.0.1:17891', 'secret'), interval=0.05)
+        with patch.object(monitor, 'snapshot', return_value={
+            'ok': True,
+            'nodes': {'Day8-native': {'online': True, 'ms': 100}, 'Residual-egress': {'online': False, 'ms': None}},
+            'connections': 1, 'upload': 0, 'download': 0,
+        }) as snap:
+            await hm.probe_now('day8')
+            await hm.probe_now('day8')
+            self.assertTrue(hm.status('day8')['degraded'])
+            await hm.pause(True)
+            paused = hm.status('direct')
+            self.assertFalse(paused['degraded'])
+            self.assertEqual(paused['nodes'], {})
+            self.assertIsNone(paused['degradedSince'])
+            before = snap.call_count
+            task = asyncio.create_task(hm.run(lambda: 'direct'))
+            await asyncio.sleep(0.08)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.assertEqual(snap.call_count, before)
+
+    async def test_run_uses_retry_interval_after_first_failure(self):
+        hm = monitor.HealthMonitor(
+            lambda: ('http://127.0.0.1:17891', 'secret'),
+            interval=10, retry_interval=0.05, degraded_interval=10,
+        )
+        calls = 0
+
+        def fake_snapshot(url, secret, *, probe_routes=True):
+            nonlocal calls
+            calls += 1
+            return {
+                'ok': True,
+                'nodes': {'Day8-native': {'online': True, 'ms': 100}, 'Residual-egress': {'online': False, 'ms': None}},
+                'connections': 1, 'upload': 0, 'download': 0,
+            }
+
+        with patch.object(monitor, 'snapshot', side_effect=fake_snapshot):
+            task = asyncio.create_task(hm.run(lambda: 'day8'))
+            try:
+                async with asyncio.timeout(2):
+                    while calls < 2:
+                        await asyncio.sleep(0.01)
+                self.assertTrue(hm.status('day8')['degraded'])
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

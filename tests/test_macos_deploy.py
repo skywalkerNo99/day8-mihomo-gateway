@@ -1,7 +1,9 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -35,3 +37,35 @@ class MacDeployTests(unittest.TestCase):
         self.assertNotIn('--profile', job['ProgramArguments'])
         self.assertNotIn('--core-config', job['ProgramArguments'])
         self.assertTrue(job['KeepAlive'] and job['RunAtLoad'])
+
+    def test_console_job_runs_silently_at_login(self):
+        job = install.console_job(Path('/synthetic/Day8Console'))
+        self.assertEqual(job['Label'], 'io.day8gateway.console')
+        self.assertEqual(job['ProgramArguments'], ['/synthetic/Day8Console', '--background'])
+        self.assertTrue(job['RunAtLoad'])
+        self.assertFalse(job['KeepAlive'])
+        self.assertEqual(job['LimitLoadToSessionType'], 'Aqua')
+
+    def test_remove_cleans_up_console_agent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            support = Path(directory) / 'support'
+            support.mkdir()
+            (support / '.local').mkdir()
+            state = support / 'installation.json'
+            state.write_text(json.dumps({'schema': 2, 'mode': 'single-app'}))
+            job = Path(directory) / 'io.day8gateway.macos.plist'
+            job.write_text('agent')
+            console_plist = Path(directory) / 'io.day8gateway.console.plist'
+            console_plist.write_text('console')
+            import macos_takeover as takeover
+            with (patch.object(takeover, 'STATE', support / 'missing-migration.json'),
+                  patch.object(install, 'SUPPORT', support),
+                  patch.object(install, 'STATE', state),
+                  patch.object(install, 'JOB', job),
+                  patch.object(install, 'CONSOLE_JOB', console_plist),
+                  patch.object(install, 'stop_agent'),
+                  patch.object(install, 'ctl') as ctl):
+                install.remove(None)
+            self.assertFalse(console_plist.exists())
+            self.assertFalse(job.exists())
+            ctl.assert_any_call('bootout', install.CONSOLE_TARGET, check=False)
