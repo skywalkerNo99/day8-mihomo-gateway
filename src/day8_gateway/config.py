@@ -37,6 +37,20 @@ def import_legacy(directory):
 RULES_DIR = Path(__file__).resolve().parents[2] / 'rules'
 LOCAL_NETS = ('127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
               '169.254.0.0/16', '::1/128', 'fc00::/7', 'fe80::/10')
+LOOPBACK_NETS = ('127.0.0.0/8', '::1/128')
+LAN_NETS = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+            '169.254.0.0/16', 'fc00::/7', 'fe80::/10')
+
+
+def local_rules(outbound):
+    rules = []
+    for subnet in LOOPBACK_NETS:
+        kind = 'IP-CIDR6' if ':' in subnet else 'IP-CIDR'
+        rules.append(f'{kind},{subnet},DIRECT,no-resolve')
+    for subnet in LAN_NETS:
+        kind = 'IP-CIDR6' if ':' in subnet else 'IP-CIDR'
+        rules.append(f'{kind},{subnet},{outbound},no-resolve')
+    return rules
 
 
 def mainland_provider():

@@ -17,9 +17,12 @@ class RulesTests(unittest.TestCase):
                                       'rule': {'kind': 'suffix', 'value': '*.Example.COM.', 'target': target}})
             rows = change('save', -1)
             rules = policy.rules(rows)
+            local = config.local_rules('REJECT')
             self.assertEqual(rules[0], 'NETWORK,UDP,REJECT')
-            self.assertEqual(rules[-6:-4], ['DOMAIN-SUFFIX,example.com,Residual-egress', 'DOMAIN-SUFFIX,example.com,REJECT'])
-            self.assertIn('RULE-SET,residential-domains,Residual-egress', rules[:-4])
+            local_idx = rules.index(local[0])
+            self.assertEqual(rules[local_idx - 2:local_idx], ['DOMAIN-SUFFIX,example.com,Residual-egress', 'DOMAIN-SUFFIX,example.com,REJECT'])
+            self.assertEqual(rules[local_idx:local_idx + len(local)], local)
+            self.assertIn('RULE-SET,residential-domains,Residual-egress', rules[:local_idx - 2])
             policy.persist(rows)
             self.assertNotIn(b'example.com', path.read_bytes())
             self.assertEqual(domain_policy.Policy(cfg, path, bytes(32)).rows, rows)
@@ -60,9 +63,17 @@ class RulesTests(unittest.TestCase):
                 ] if interface else [])
                 defaults = policy.render([], interface)
                 self.assertEqual(defaults['proxies'], parts['proxies'])
-                self.assertEqual(defaults['rules'][-4:], ['DOMAIN-SUFFIX,cn,' + route,
+                local = config.local_rules(route)
+                self.assertEqual(defaults['rules'][-(len(local) + 4):], [*local, 'DOMAIN-SUFFIX,cn,' + route,
                     'RULE-SET,cn-networks,' + route, *cfg['rules'][-2:]])
                 self.assertLess(idx, rules.index('DOMAIN-SUFFIX,cn,' + route))
+                lan_rule = f'IP-CIDR,192.168.0.0/16,{route},no-resolve'
+                lan_idx = rules.index(lan_rule)
+                self.assertIn('NETWORK,UDP,REJECT', rules[:lan_idx])
+                self.assertIn('RULE-SET,residential-domains,Residual-egress', rules[:lan_idx])
+                self.assertNotIn('IP-CIDR,192.168.0.0/16,DIRECT,no-resolve', rules)
+                self.assertIn('IP-CIDR,127.0.0.0/8,DIRECT,no-resolve', rules)
+                self.assertIn('IP-CIDR6,::1/128,DIRECT,no-resolve', rules)
 
     def test_rule_injection_and_ip_rejected(self):
         for value in ('foo,MATCH,DIRECT', 'a/b', 'https://example.com', '1.1.1.1', '*.x', '-bad', 'a..b'):

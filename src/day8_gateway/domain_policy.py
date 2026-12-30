@@ -121,6 +121,7 @@ class Policy:
             if target != 'REJECT':
                 result.append(prefix + 'REJECT')
         direct = config.PHYSICAL_DIRECT if interface else 'REJECT'
+        result.extend(config.local_rules(direct))
         result.extend(config.mainland_rules(direct))
         return result + self.base[-2:]
 
