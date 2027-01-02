@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import sqlite3
 import subprocess
@@ -134,3 +135,106 @@ class TrafficReportTests(unittest.TestCase):
                 input='{}', text=True, capture_output=True, check=False,
             )
             self.assertFalse(json.loads(missing.stdout)['ok'])
+
+    def test_minute_granularity_presets_locking_drilldown_and_fallbacks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'ledger.sqlite3'
+            ledger = Ledger(path)
+            now = 600 * 3600 + 30 * 60 + 15
+            spike_a = now - 10 * 60
+            spike_b = now - 9 * 60
+            earlier = now - 25 * 60
+            try:
+                ledger.record(spike_a, 'transport', '', '', '', 100, 10)
+                ledger.record(spike_a, 'Residual-egress', 'mac-tun', '', 'spike.test', 90, 5)
+                ledger.record(spike_b, 'transport', '', '', '', 50, 8)
+                ledger.record(spike_b, 'Residual-egress', 'mac-tun', '', 'spike.test', 40, 4)
+                ledger.record(earlier, 'transport', '', '', '', 20, 40)
+                ledger.record(earlier, 'Day8-native', 'mac-tun', '', 'normal.test', 15, 35)
+                ledger.flush(now)
+
+                # 15m defaults to 1-minute buckets and includes current minute
+                q15 = query(path, {'preset': '15m'}, now)
+                self.assertEqual(q15['bucketMinutes'], 1)
+                self.assertEqual(q15['autoBucketMinutes'], 1)
+                self.assertEqual(q15['availableBuckets'], [1, 5])
+                self.assertFalse(q15['granularityFallback'])
+                self.assertEqual(len(q15['buckets']), 15)
+                self.assertEqual(q15['summary']['upload'], 150)
+
+                # 1h defaults to 1-minute buckets (60) and supports manual 5m / 15m / 60m
+                q1h = query(path, {'preset': '1h', 'includeCurrent': True}, now)
+                self.assertEqual(q1h['bucketMinutes'], 1)
+                self.assertEqual(len(q1h['buckets']), 60)
+                self.assertEqual(q1h['availableBuckets'], [1, 5, 15, 60])
+
+                q1h_5m = query(path, {'preset': '1h', 'includeCurrent': True, 'bucketMinutes': 5}, now)
+                self.assertEqual(q1h_5m['bucketMinutes'], 5)
+                self.assertFalse(q1h_5m['granularityFallback'])
+                self.assertTrue(all(b['start'] % 300 == 0 for b in q1h_5m['buckets']))
+
+                # Locking a specific 1-minute bucket filters summary & targets accurately
+                lock_ts = (spike_a // 60) * 60
+                q_lock = query(path, {'preset': '1h', 'includeCurrent': True, 'bucketMinutes': 1, 'lockedStart': lock_ts}, now)
+                self.assertEqual(q_lock['lockedStart'], lock_ts)
+                self.assertEqual(q_lock['lockedEnd'], lock_ts + 60)
+                self.assertEqual(q_lock['summary']['upload'], 100)
+                self.assertEqual([t['name'] for t in q_lock['targets']], ['spike.test'])
+
+                # Drilldown follows minute granularity
+                q_drill = query(path, {'preset': '15m', 'drilldownTarget': 'spike.test'}, now)
+                self.assertEqual(len(q_drill['drilldown']['buckets']), 15)
+                self.assertEqual(q_drill['drilldown']['peakBucket']['upload'], 90)
+
+                # 6h / 24h / 7d / 30d defaults and manual options
+                self.assertEqual(query(path, {'preset': '6h'}, now)['bucketMinutes'], 15)
+                self.assertEqual(query(path, {'preset': '6h', 'bucketMinutes': 5}, now)['bucketMinutes'], 5)
+                self.assertEqual(query(path, {'preset': '24h'}, now)['bucketMinutes'], 30)
+                self.assertEqual(query(path, {'preset': '24h', 'bucketMinutes': 15}, now)['bucketMinutes'], 15)
+                self.assertEqual(query(path, {'preset': '7d'}, now)['bucketMinutes'], 360)
+                self.assertEqual(query(path, {'preset': '7d', 'bucketMinutes': 60}, now)['bucketMinutes'], 60)
+                self.assertEqual(query(path, {'preset': '30d'}, now)['bucketMinutes'], 1440)
+                self.assertEqual(query(path, {'preset': '30d', 'bucketMinutes': 360}, now)['bucketMinutes'], 360)
+
+                # No minute data in window with hourly data present falls back cleanly to 60m
+                q_fallback = query(path, {'preset': '6h', 'includeCurrent': True, 'bucketMinutes': 5}, now + 3 * 3600)
+                self.assertTrue(q_fallback['granularityFallback'] or q_fallback['minuteDataSince'] is not None)
+            finally:
+                ledger.close()
+
+            # Explicitly test no_minute_data_yet fallback when usage has data but usage_minute is empty
+            empty_min_path = Path(temp) / 'empty_min.sqlite3'
+            l2 = Ledger(empty_min_path)
+            try:
+                l2.record(now - 10 * 60, 'transport', '', '', '', 55, 5)
+                l2.flush(now)
+                with l2.db:
+                    l2.db.execute('DELETE FROM usage_minute')
+                qf = query(empty_min_path, {'preset': '1h', 'includeCurrent': True}, now)
+                self.assertTrue(qf['granularityFallback'])
+                self.assertEqual(qf['granularityReason'], 'no_minute_data_yet')
+                self.assertEqual(qf['bucketMinutes'], 60)
+                self.assertEqual(qf['summary']['upload'], 55)
+            finally:
+                l2.close()
+
+            # Legacy DB without usage_minute table falls back cleanly to hourly mode
+            legacy_path = Path(temp) / 'legacy.sqlite3'
+            with closing(sqlite3.connect(legacy_path)) as ldb:
+                with ldb:
+                    ldb.execute("""
+                        CREATE TABLE usage (
+                            hour INTEGER, route TEXT, source TEXT, process TEXT, destination TEXT,
+                            upload INTEGER, download INTEGER,
+                            PRIMARY KEY (hour, route, source, process, destination)
+                        ) WITHOUT ROWID
+                    """)
+                    ldb.execute(
+                        "INSERT INTO usage VALUES (?, 'transport', '', '', '', 88, 22)",
+                        (now // 3600,),
+                    )
+            ql = query(legacy_path, {'preset': '1h', 'includeCurrent': True}, now)
+            self.assertTrue(ql['granularityFallback'])
+            self.assertEqual(ql['granularityReason'], 'minute_table_missing')
+            self.assertEqual(ql['bucketMinutes'], 60)
+            self.assertEqual(ql['summary']['upload'], 88)

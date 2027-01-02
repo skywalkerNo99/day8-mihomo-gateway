@@ -36,6 +36,7 @@ struct TrafficReport: Decodable {
 }
 
 private enum TrafficPreset: String, CaseIterable {
+    case fifteenMin = "15m"
     case oneHour = "1h"
     case sixHours = "6h"
     case day = "24h"
@@ -45,12 +46,36 @@ private enum TrafficPreset: String, CaseIterable {
 
     var label: String {
         switch self {
+        case .fifteenMin: return "15m"
         case .oneHour: return "1h"
         case .sixHours: return "6h"
         case .day: return "24h"
         case .week: return "7d"
         case .month: return "30d"
         case .custom: return "自定义"
+        }
+    }
+
+    var autoBucketMinutes: Int {
+        switch self {
+        case .fifteenMin, .oneHour: return 1
+        case .sixHours: return 15
+        case .day: return 30
+        case .week: return 360
+        case .month: return 1440
+        case .custom: return 30
+        }
+    }
+
+    var fallbackBuckets: [Int] {
+        switch self {
+        case .fifteenMin: return [1, 5]
+        case .oneHour: return [1, 5, 15, 60]
+        case .sixHours: return [5, 15, 30, 60]
+        case .day: return [15, 30, 60]
+        case .week: return [60, 360, 1440]
+        case .month: return [360, 1440]
+        case .custom: return [1, 5, 15, 30, 60, 360, 1440]
         }
     }
 }
@@ -68,14 +93,15 @@ struct TrafficView: View {
     @State private var preset: TrafficPreset = .day
     @State private var customStart = Date().addingTimeInterval(-24 * 3600)
     @State private var customEnd = Date()
-    @State private var includeCurrent = false
+    @State private var includeCurrent = true
+    @State private var bucketMinutes: Int = 0
     @State private var searchText = ""
     @State private var debouncedQuery = ""
     @State private var targetKind = "all"
     @State private var routeFilter = "all"
     @State private var sourceFilter = "all"
     @State private var sortBy = "upload"
-    @State private var lockedHour: TimeInterval?
+    @State private var lockedStart: TimeInterval?
     @State private var drilldownTarget: String?
 
     @State private var result: TrafficQueryResult?
@@ -88,15 +114,16 @@ struct TrafficView: View {
     private var queryTaskKey: String {
         [
             preset.rawValue,
-            String(Int64(customStart.timeIntervalSince1970 / 3600)),
-            String(Int64(customEnd.timeIntervalSince1970 / 3600)),
+            String(Int64(customStart.timeIntervalSince1970 / 60)),
+            String(Int64(customEnd.timeIntervalSince1970 / 60)),
             String(includeCurrent),
+            String(bucketMinutes),
             debouncedQuery,
             targetKind,
             routeFilter,
             sourceFilter,
             sortBy,
-            lockedHour.map { String(Int64($0)) } ?? "",
+            lockedStart.map { String(Int64($0)) } ?? "",
             drilldownTarget ?? "",
         ].joined(separator: "|")
     }
@@ -110,13 +137,15 @@ struct TrafficView: View {
             start: preset == .custom ? Int64(customStart.timeIntervalSince1970) : nil,
             end: preset == .custom ? Int64(customEnd.timeIntervalSince1970) : nil,
             includeCurrent: includeCurrent,
+            bucketMinutes: bucketMinutes > 0 ? bucketMinutes : nil,
             query: debouncedQuery,
             targetKind: targetKind,
             route: routeFilter,
             source: sourceFilter,
             sortBy: sortBy,
             limit: 80,
-            lockedHour: lockedHour.map { Int64($0) },
+            lockedStart: lockedStart.map { Int64($0) },
+            lockedHour: lockedStart.map { Int64($0) },
             drilldownTarget: drilldownTarget
         )
         do {
@@ -170,7 +199,8 @@ struct TrafficView: View {
         if let inc = focus.includeCurrent {
             includeCurrent = inc
         }
-        lockedHour = focus.lockedHour
+        bucketMinutes = focus.bucketMinutes ?? 0
+        lockedStart = focus.lockedHour
         drilldownTarget = focus.drilldownTarget
         model.pendingTrafficFocus = nil
         if subtab == 0 {
@@ -189,7 +219,8 @@ struct TrafficView: View {
         if let inc = focus.includeCurrent {
             includeCurrent = inc
         }
-        lockedHour = focus.lockedHour
+        bucketMinutes = focus.bucketMinutes ?? 0
+        lockedStart = focus.lockedHour
         drilldownTarget = focus.drilldownTarget
         Task { await fetchQuery() }
     }
@@ -254,18 +285,41 @@ struct TrafficView: View {
         }
     }
 
+    private func fallbackNote(_ q: TrafficQueryResult) -> String? {
+        if q.granularityFallback == true {
+            switch q.granularityReason {
+            case "minute_retention_exceeded":
+                return "超出 48 小时分钟保留期，已按小时展示"
+            case "no_minute_data_yet":
+                return "当前时段暂无分钟明细，已按小时展示"
+            case "minute_table_missing":
+                return "账本尚未建立分钟表，已按小时展示"
+            default:
+                return "已自动回退到小时粒度"
+            }
+        }
+        if let since = q.minuteDataSince, since > q.start {
+            return "分钟明细自 \(formatShortClock(since)) 起"
+        }
+        return nil
+    }
+
     private func trendChart(_ q: TrafficQueryResult) -> some View {
         let peak = max(q.buckets.map(\.total).max() ?? 0, 1)
+        let effectiveMinutes = q.bucketMinutes ?? max(60, q.bucketHours * 60)
+        let lockStartVal = q.lockedStart ?? q.lockedHour
+        let barSpacing: CGFloat = q.buckets.count > 48 ? 1 : (q.buckets.count > 24 ? 2 : 3)
+        let note = fallbackNote(q)
         return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("流量趋势（每柱 \(q.bucketHours) 小时）").font(.headline)
-                if let lockStart = q.lockedHour {
-                    let lockEnd = q.lockedEnd ?? (lockStart + TimeInterval(q.bucketHours) * 3600)
+            HStack(spacing: 8) {
+                Text("流量趋势（每柱 \(formatGranularityLabel(effectiveMinutes))）").font(.headline)
+                if let lockStartVal {
+                    let lockEnd = q.lockedEnd ?? (lockStartVal + TimeInterval(effectiveMinutes) * 60)
                     HStack(spacing: 5) {
-                        Text("已锁定 \(formatTrafficStamp(lockStart)) – \(formatShortClock(lockEnd))")
+                        Text("已锁定 \(formatTrafficStamp(lockStartVal)) – \(formatShortClock(lockEnd))")
                             .font(.caption.weight(.medium))
                         Button {
-                            lockedHour = nil
+                            lockedStart = nil
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                         }
@@ -274,37 +328,41 @@ struct TrafficView: View {
                     }
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(Color.accentColor.opacity(0.15), in: Capsule())
+                } else if let note {
+                    Text(note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.10), in: Capsule())
                 }
                 Spacer()
                 Label("上传", systemImage: "square.fill").font(.caption).foregroundStyle(.teal)
                 Label("下载", systemImage: "square.fill").font(.caption).foregroundStyle(.blue)
                 Text("点击柱体锁定/取消锁定").font(.caption2).foregroundStyle(.secondary)
             }
-            HStack(alignment: .bottom, spacing: 3) {
+            HStack(alignment: .bottom, spacing: barSpacing) {
                 ForEach(q.buckets) { bucket in
-                    let isSelected = q.lockedHour.map { bucket.start <= $0 && $0 < bucket.end } ?? false
+                    let isSelected = lockStartVal.map { bucket.start <= $0 && $0 < bucket.end } ?? false
+                    let isDimmed = lockStartVal != nil && !isSelected
                     let desc = bucket.recorded
                         ? "上传 \(formatTrafficBytes(bucket.upload)) · 下载 \(formatTrafficBytes(bucket.download))"
                         : "无记录"
                     Button {
-                        if isSelected {
-                            lockedHour = nil
-                        } else {
-                            lockedHour = bucket.start
-                        }
+                        lockedStart = isSelected ? nil : bucket.start
                     } label: {
                         VStack(spacing: 0) {
                             if bucket.recorded && bucket.total > 0 {
                                 Rectangle().fill(Color.teal)
-                                    .frame(height: 82 * CGFloat(bucket.upload) / CGFloat(peak))
+                                    .frame(height: max(bucket.upload > 0 ? 2 : 0, 82 * CGFloat(bucket.upload) / CGFloat(peak)))
                                 Rectangle().fill(Color.blue)
-                                    .frame(height: 82 * CGFloat(bucket.download) / CGFloat(peak))
+                                    .frame(height: max(bucket.download > 0 ? 2 : 0, 82 * CGFloat(bucket.download) / CGFloat(peak)))
                             } else {
                                 Rectangle().fill(Color.secondary.opacity(0.30)).frame(height: 2)
                             }
                         }
                         .frame(maxWidth: .infinity, minHeight: 86, alignment: .bottom)
-                        .padding(.horizontal, 1)
+                        .padding(.horizontal, q.buckets.count > 48 ? 0 : 1)
+                        .opacity(isDimmed ? 0.40 : 1.0)
                         .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
                         .overlay(
                             RoundedRectangle(cornerRadius: 2)
@@ -320,10 +378,13 @@ struct TrafficView: View {
             HStack {
                 Text(formatTrafficStamp(q.start))
                 Spacer()
+                Text("共 \(q.buckets.count) 柱")
+                Spacer()
                 Text(formatTrafficStamp(q.end))
             }
             .font(.caption2)
             .foregroundStyle(.secondary)
+            .monospacedDigit()
         }
         .padding(10)
         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
@@ -399,7 +460,7 @@ struct TrafficView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, minHeight: 38, alignment: .bottom)
-                        .help("\(formatTrafficStamp(b.start)) · ↑\(formatTrafficBytes(b.upload)) ↓\(formatTrafficBytes(b.download))")
+                        .help("\(formatTrafficStamp(b.start)) – \(formatShortClock(b.end)) · ↑\(formatTrafficBytes(b.upload)) ↓\(formatTrafficBytes(b.download))")
                     }
                 }
                 HStack(alignment: .top, spacing: 24) {
@@ -500,6 +561,8 @@ struct TrafficView: View {
                 activeAlertBanner
 
                 VStack(alignment: .leading, spacing: 8) {
+                    let availableBuckets = result?.availableBuckets ?? preset.fallbackBuckets
+                    let autoMin = result?.autoBucketMinutes ?? preset.autoBucketMinutes
                     HStack(spacing: 10) {
                         Picker("时间范围", selection: $preset) {
                             ForEach(TrafficPreset.allCases, id: \.self) { p in
@@ -508,13 +571,25 @@ struct TrafficView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 310)
-                        .onChange(of: preset) { _, _ in lockedHour = nil }
+                        .frame(width: 360)
+                        .onChange(of: preset) { _, _ in
+                            bucketMinutes = 0
+                            lockedStart = nil
+                        }
 
-                        Toggle("含当前小时", isOn: $includeCurrent)
+                        Picker("粒度", selection: $bucketMinutes) {
+                            Text("自动（\(formatGranularityLabel(autoMin))）").tag(0)
+                            ForEach(availableBuckets, id: \.self) { mins in
+                                Text(formatGranularityLabel(mins)).tag(mins)
+                            }
+                        }
+                        .frame(width: 145)
+                        .onChange(of: bucketMinutes) { _, _ in lockedStart = nil }
+
+                        Toggle("含当前时段", isOn: $includeCurrent)
                             .toggleStyle(.checkbox)
                             .font(.caption)
-                            .onChange(of: includeCurrent) { _, _ in lockedHour = nil }
+                            .onChange(of: includeCurrent) { _, _ in lockedStart = nil }
                         Spacer()
                     }
                     if preset == .custom {
