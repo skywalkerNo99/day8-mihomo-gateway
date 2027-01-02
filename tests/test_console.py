@@ -1,5 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
+import io
+import json
 import os
 import time
 from pathlib import Path
@@ -9,7 +11,8 @@ from unittest.mock import patch
 
 from cryptography.exceptions import InvalidTag
 
-from day8_gateway import desktop, macos_service, monitor, node_updates, official
+from day8_gateway import desktop, macos_service, monitor, node_updates, official, runtime
+from day8_gateway.traffic import Ledger
 from test_vault_config import fixture
 
 
@@ -99,6 +102,177 @@ class ConsoleTests(unittest.TestCase):
             result = desktop.main(['health-status'])
         control.assert_called_once_with(desktop.ROOT, 'health-status')
         self.assertEqual(result['systemTunnel'], 'utun63')
+
+    def test_desktop_traffic_actions_and_offline_fallback(self):
+        with patch.object(desktop.runtime, 'control', return_value={'ok': True, 'query': {'summary': {}}}) as control, \
+             patch('sys.stdin', io.TextIOWrapper(io.BytesIO(b'{"preset":"6h"}'))):
+            result = desktop.main(['traffic-query'])
+        self.assertTrue(result['ok'])
+        control.assert_called_once_with(desktop.ROOT, 'traffic-query', params={'preset': '6h'})
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            local = root / '.local'
+            local.mkdir(mode=0o700)
+            ledger = Ledger(local / 'traffic.sqlite3')
+            now = int(time.time())
+            ledger.record(now, 'Day8-native', 'mac-tun', '', 'offline.test', 42, 7)
+            ledger.flush(now)
+            ledger.close()
+            with patch.object(desktop, 'ROOT', root), \
+                 patch.object(desktop.runtime, 'control', side_effect=OSError('down')), \
+                 patch('sys.stdin', io.TextIOWrapper(io.BytesIO(b'{"preset":"1h","includeCurrent":true}'))):
+                offline = desktop.main(['traffic-query'])
+            self.assertTrue(offline['ok'])
+            self.assertEqual([t['name'] for t in offline['query']['targets']], ['offline.test'])
+
+        with patch.object(desktop.runtime, 'control', return_value={'ok': True, 'trafficAlerts': {}}) as control:
+            desktop.main(['traffic-alerts', '--evaluate'])
+        control.assert_called_once_with(desktop.ROOT, 'traffic-alerts', evaluate=True)
+
+        with patch.object(desktop.runtime, 'control', return_value={'ok': True, 'trafficAlerts': {}}) as control, \
+             patch('sys.stdin', io.TextIOWrapper(io.BytesIO(b'{"op":"reset-defaults"}'))):
+            desktop.main(['traffic-alerts-rules'])
+        control.assert_called_once_with(desktop.ROOT, 'traffic-alerts-rules', payload={'op': 'reset-defaults'})
+
+        with patch.object(desktop.runtime, 'control', return_value={'ok': True, 'trafficAlerts': {}}) as control, \
+             patch('sys.stdin', io.TextIOWrapper(io.BytesIO(b'{"action":"ack-all"}'))):
+            desktop.main(['traffic-alerts-action'])
+        control.assert_called_once_with(desktop.ROOT, 'traffic-alerts-action', payload={'action': 'ack-all'})
+
+        oversized = b'a' * (node_updates.LIMIT + 1)
+        with patch('sys.stdin', io.TextIOWrapper(io.BytesIO(oversized))):
+            with self.assertRaises(ValueError):
+                desktop.main(['traffic-alerts-rules'])
+
+
+class RuntimeTrafficControlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_serve_control_socket_handles_traffic_query_and_alerts(self):
+        base = fixture()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            read_fd, write_fd = os.pipe()
+            socks_closed = asyncio.Event()
+
+            class FakeStdin:
+                def write(self, _data):
+                    pass
+
+                async def drain(self):
+                    pass
+
+                def close(self):
+                    pass
+
+                async def wait_closed(self):
+                    pass
+
+            class FakeProc:
+                pid = 4242
+                returncode = None
+                stdin = FakeStdin()
+                stdout = None
+
+                async def wait(self):
+                    await socks_closed.wait()
+                    self.returncode = 0
+                    return 0
+
+                def terminate(self):
+                    socks_closed.set()
+
+                def kill(self):
+                    socks_closed.set()
+
+            class FakeReader:
+                async def readexactly(self, _n):
+                    return b'\x05\x00'
+
+            class FakeWriter:
+                def write(self, _data):
+                    pass
+
+                async def drain(self):
+                    pass
+
+                def close(self):
+                    pass
+
+                async def wait_closed(self):
+                    pass
+
+            async def fake_adapter(_node, stop, **_kwargs):
+                _kwargs['ready'].set()
+                _kwargs['usage'](1200, 3400)
+                await stop.wait()
+
+            async def fake_exec(*_args, **_kwargs):
+                return FakeProc()
+
+            async def fake_open_connection(*_args, **_kwargs):
+                return FakeReader(), FakeWriter()
+
+            args = type('Args', (), {
+                'root': root,
+                'adapter_port': 0,
+                'port': 19999,
+                'controller_port': 19998,
+                'mihomo': Path('mihomo-stub'),
+                'connection_logs': False,
+            })()
+            cfg = {'secret': 'stub', 'proxies': []}
+
+            with patch.object(runtime.adapter, 'serve', side_effect=fake_adapter), \
+                 patch.object(runtime.controller, 'request', return_value={'connections': []}), \
+                 patch.object(runtime.asyncio, 'create_subprocess_exec', side_effect=fake_exec), \
+                 patch.object(runtime.asyncio, 'open_connection', side_effect=fake_open_connection):
+                serve_task = asyncio.create_task(
+                    runtime.serve(base, cfg, args, ready_fd=write_fd)
+                )
+                try:
+                    ready = await asyncio.to_thread(os.read, read_fd, 16)
+                    self.assertEqual(ready, b'OK\n')
+
+                    res_q = await asyncio.to_thread(
+                        runtime.control, root, 'traffic-query',
+                        params={'preset': '1h', 'includeCurrent': True},
+                    )
+                    self.assertTrue(res_q['ok'])
+                    self.assertEqual(res_q['query']['summary']['upload'], 1200)
+                    self.assertEqual(res_q['query']['summary']['download'], 3400)
+
+                    res_a = await asyncio.to_thread(runtime.control, root, 'traffic-alerts', evaluate=True)
+                    self.assertTrue(res_a['ok'])
+                    self.assertIn('rules', res_a['trafficAlerts'])
+
+                    res_bad = await asyncio.to_thread(
+                        runtime.control, root, 'traffic-alerts-rules',
+                        payload={'op': 'delete', 'id': 'builtin-total-1h-upload'},
+                    )
+                    self.assertFalse(res_bad['ok'])
+
+                    res_act = await asyncio.to_thread(
+                        runtime.control, root, 'traffic-alerts-action',
+                        payload={'action': 'mute', 'minutes': 30},
+                    )
+                    self.assertTrue(res_act['ok'])
+                    self.assertIsNotNone(res_act['trafficAlerts']['mutedUntil'])
+
+                    res_unmute = await asyncio.to_thread(
+                        runtime.control, root, 'traffic-alerts-action',
+                        payload={'action': 'unmute'},
+                    )
+                    self.assertTrue(res_unmute['ok'])
+                    self.assertIsNone(res_unmute['trafficAlerts']['mutedUntil'])
+
+                    res_stop = await asyncio.to_thread(runtime.control, root, 'stop')
+                    self.assertTrue(res_stop['ok'])
+                    await asyncio.wait_for(serve_task, timeout=5)
+                finally:
+                    if not serve_task.done():
+                        serve_task.cancel()
+                        await asyncio.gather(serve_task, return_exceptions=True)
+                    os.close(read_fd)
 
 
 class HealthMonitorTests(unittest.IsolatedAsyncioTestCase):

@@ -49,10 +49,42 @@ def send_packet(context, target, packet):
     docker(context, 'exec', '-i', container['id'], 'python3', 'gateway', 'accept-node', packet=packet)
 
 
+def _read_json_stdin(default=None):
+    data = sys.stdin.buffer.read(node_updates.LIMIT + 1)
+    if len(data) > node_updates.LIMIT:
+        raise ValueError('Input too large.')
+    if not data.strip() and default is not None:
+        return default
+    payload = json.loads(data)
+    if not isinstance(payload, dict):
+        raise ValueError('Input must be a JSON object.')
+    return payload
+
+
 def main(args):
     action, *params = args
     if action == 'routing-mode':
         return runtime.control(ROOT, action)
+    if action == 'traffic-query':
+        req = _read_json_stdin(default={})
+        try:
+            return runtime.control(ROOT, 'traffic-query', params=req)
+        except OSError:
+            import sqlite3
+            from . import traffic_report
+            try:
+                return {'ok': True, 'query': traffic_report.query(ROOT / '.local/traffic.sqlite3', req)}
+            except (OSError, sqlite3.Error, ValueError):
+                return {'ok': False, 'error': 'TrafficUnavailable'}
+    if action == 'traffic-alerts':
+        evaluate = '--evaluate' in params
+        return runtime.control(ROOT, 'traffic-alerts', evaluate=evaluate)
+    if action == 'traffic-alerts-rules':
+        payload = _read_json_stdin()
+        return runtime.control(ROOT, 'traffic-alerts-rules', payload=payload)
+    if action == 'traffic-alerts-action':
+        payload = _read_json_stdin()
+        return runtime.control(ROOT, 'traffic-alerts-action', payload=payload)
     if action == 'set-routing-mode':
         return runtime.control(ROOT, action, mode=params[0])
     if action in ('lan-proxy', 'lan-monitor'):

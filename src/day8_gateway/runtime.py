@@ -10,13 +10,14 @@ from pathlib import Path
 import signal
 import socket
 import sqlite3
+import time
 
-from . import catalog, adapter, config, controller, domain_policy, lan_proxy, monitor as metrics, node_updates, residual, traffic, verify
+from . import catalog, adapter, config, controller, domain_policy, lan_proxy, monitor as metrics, node_updates, residual, traffic, traffic_alerts, traffic_report, verify
 
 
 def control(root, command, **kwargs):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        timeouts = {'save-residual': 180, 'change-domain-rule': 60, 'verify-system-tun': 90, 'route-delays': 1500, 'verify': 160, 'apply-node': 160, 'health': 160, 'set-routing-mode': 240}
+        timeouts = {'save-residual': 180, 'change-domain-rule': 60, 'verify-system-tun': 90, 'route-delays': 1500, 'verify': 160, 'apply-node': 160, 'health': 160, 'set-routing-mode': 240, 'traffic-query': 15, 'traffic-alerts': 15, 'traffic-alerts-rules': 15, 'traffic-alerts-action': 15}
         sock.settimeout(60 if command == 'configure-lan-proxy' else timeouts.get(command, 5))
         sock.connect(str(Path(root) / '.local/control.sock'))
         sock.sendall(json.dumps({'command': command, **kwargs}).encode() + b'\n')
@@ -83,10 +84,21 @@ async def serve(payload, cfg, args, ready_fd=None):
     update_lock = asyncio.Lock()
     child = None
     listener = None
-    monitor = uplink_monitor = usage_monitor = health_task = None
+    monitor = uplink_monitor = usage_monitor = alert_task = health_task = None
     socket_path = local / 'control.sock'
     restarts = 0
     hidden_upstreams = {payload['day8']['server'], payload['residual']['server'], payload['expected_exit_ip']}
+    alert_engine = None
+    if ledger is not None:
+        try:
+            alert_engine = traffic_alerts.AlertEngine(
+                local / 'traffic.sqlite3',
+                local,
+                flush_ledger=ledger.flush,
+                hidden_upstreams=hidden_upstreams,
+            )
+        except (OSError, sqlite3.Error):
+            logging.warning('Local traffic alert engine could not start.')
 
     async def log_connections(stream):
         while line := await stream.readline():
@@ -313,6 +325,40 @@ async def serve(payload, cfg, args, ready_fd=None):
             elif command == 'traffic':
                 result = (ledger.report(message.get('hours', 24)) if ledger else
                           {'ok': False, 'error': 'Local traffic accounting is unavailable.'})
+            elif command == 'traffic-query':
+                if ledger is None:
+                    result = {'ok': False, 'error': 'Local traffic accounting is unavailable.'}
+                else:
+                    try:
+                        now = int(time.time())
+                        ledger.flush(now)
+                        result = {'ok': True, 'query': traffic_report.query(
+                            local / 'traffic.sqlite3', message.get('params') or {}, now)}
+                    except ValueError as exc:
+                        result = {'ok': False, 'error': str(exc)}
+            elif command == 'traffic-alerts':
+                if alert_engine is None:
+                    result = {'ok': False, 'error': 'Traffic alert engine is unavailable.'}
+                else:
+                    if message.get('evaluate'):
+                        alert_engine.evaluate()
+                    result = alert_engine.status()
+            elif command == 'traffic-alerts-rules':
+                if alert_engine is None:
+                    result = {'ok': False, 'error': 'Traffic alert engine is unavailable.'}
+                else:
+                    try:
+                        result = alert_engine.save_rules(message.get('payload') or {})
+                    except (KeyError, TypeError, ValueError) as exc:
+                        result = {'ok': False, 'error': str(exc)}
+            elif command == 'traffic-alerts-action':
+                if alert_engine is None:
+                    result = {'ok': False, 'error': 'Traffic alert engine is unavailable.'}
+                else:
+                    try:
+                        result = alert_engine.apply_action(message.get('payload') or {})
+                    except (KeyError, TypeError, ValueError) as exc:
+                        result = {'ok': False, 'error': str(exc)}
             elif command == 'set-routing-mode':
                 result = await set_routing_mode(message['mode'])
             elif command == 'lan-proxy' and policy is not None:
@@ -434,6 +480,8 @@ async def serve(payload, cfg, args, ready_fd=None):
             monitor = asyncio.create_task(watch())
             if ledger is not None:
                 usage_monitor = asyncio.create_task(ledger.run(*endpoint(), hidden_upstreams))
+            if alert_engine is not None:
+                alert_task = asyncio.create_task(alert_engine.run(stop))
             if health_monitor is not None:
                 health_task = asyncio.create_task(health_monitor.run(lambda: routing_mode))
         if policy is not None:
@@ -465,6 +513,9 @@ async def serve(payload, cfg, args, ready_fd=None):
         if usage_monitor:
             usage_monitor.cancel()
             await asyncio.gather(usage_monitor, return_exceptions=True)
+        if alert_task:
+            alert_task.cancel()
+            await asyncio.gather(alert_task, return_exceptions=True)
         if health_task:
             health_task.cancel()
             await asyncio.gather(health_task, return_exceptions=True)
@@ -484,6 +535,9 @@ async def serve(payload, cfg, args, ready_fd=None):
             monitor.cancel()
             await asyncio.gather(monitor, return_exceptions=True)
         await asyncio.gather(task, return_exceptions=True)
+        if alert_engine is not None:
+            with contextlib.suppress(sqlite3.Error):
+                alert_engine.close()
         if ledger is not None:
             with contextlib.suppress(sqlite3.Error):
                 ledger.close()
