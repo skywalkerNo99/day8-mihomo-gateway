@@ -10,6 +10,7 @@ import time
 from . import config, controller
 
 HOURS = 31 * 24
+MINUTES = 48 * 60
 LOG = logging.getLogger(__name__)
 LABEL = re.compile(r'[a-zA-Z0-9._-]{1,253}')
 
@@ -31,11 +32,18 @@ class Ledger:
                 upload INTEGER, download INTEGER,
                 PRIMARY KEY (hour, route, source, process, destination)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_minute (
+                minute INTEGER, route TEXT, source TEXT, process TEXT, destination TEXT,
+                upload INTEGER, download INTEGER,
+                PRIMARY KEY (minute, route, source, process, destination)
+            ) WITHOUT ROWID;
         """)
         self.previous = {}
         self.pending = {}
+        self.pending_minute = {}
         self.last_sample = None
         self.pruned_hour = None
+        self.pruned_minute = None
 
     def transferred(self, upload, download):
         self.record(int(time.time()), 'transport', '', '', '', upload, download)
@@ -45,6 +53,9 @@ class Ledger:
             key = (now // 3600, route, source, process, destination)
             previous_upload, previous_download = self.pending.get(key, (0, 0))
             self.pending[key] = (previous_upload + upload, previous_download + download)
+            mkey = (now // 60, route, source, process, destination)
+            prev_mu, prev_md = self.pending_minute.get(mkey, (0, 0))
+            self.pending_minute[mkey] = (prev_mu + upload, prev_md + download)
 
     def sample(self, connections, hidden, now):
         current = {}
@@ -78,18 +89,31 @@ class Ledger:
 
     def flush(self, now):
         hour = now // 3600
-        if not self.pending and self.pruned_hour == hour:
+        minute = now // 60
+        if (not self.pending and not self.pending_minute
+                and self.pruned_hour == hour and self.pruned_minute == minute):
             return
         rows = [(*key, *counts) for key, counts in self.pending.items()]
+        minute_rows = [(*key, *counts) for key, counts in self.pending_minute.items()]
         with self.db:
-            self.db.executemany("""
-                INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download
-            """, rows)
+            if rows:
+                self.db.executemany("""
+                    INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download
+                """, rows)
+            if minute_rows:
+                self.db.executemany("""
+                    INSERT INTO usage_minute VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT DO UPDATE SET upload=upload+excluded.upload, download=download+excluded.download
+                """, minute_rows)
             if self.pruned_hour != hour:
                 self.db.execute('DELETE FROM usage WHERE hour < ?', (hour - HOURS + 1,))
+            if self.pruned_minute != minute:
+                self.db.execute('DELETE FROM usage_minute WHERE minute < ?', (minute - MINUTES + 1,))
         self.pruned_hour = hour
+        self.pruned_minute = minute
         self.pending.clear()
+        self.pending_minute.clear()
 
     def report(self, hours, now=None):
         if type(hours) is not int or not 1 <= hours <= HOURS:

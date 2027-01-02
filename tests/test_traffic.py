@@ -53,6 +53,37 @@ class TrafficTests(unittest.TestCase):
             self.assertEqual(row['source'], 'mac-tun')
             ledger.close()
 
+    def test_minute_table_records_and_prunes_independently_from_hourly(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'usage.db'
+            ledger = traffic.Ledger(path)
+            now = 2000 * 3600 + 120
+            old_ts = now - (traffic.MINUTES + 10) * 60
+            fresh_ts = now - 5 * 60
+            try:
+                ledger.record(old_ts, 'transport', '', '', '', 10, 20)
+                ledger.record(fresh_ts, 'transport', '', '', '', 30, 40)
+                ledger.record(fresh_ts, 'Residual-egress', 'mac-tun', '', 'api.example', 12, 8)
+                ledger.flush(now)
+                minute_rows = ledger.db.execute(
+                    'SELECT minute, route, upload, download FROM usage_minute ORDER BY minute'
+                ).fetchall()
+                self.assertEqual(
+                    minute_rows,
+                    [
+                        (fresh_ts // 60, 'Residual-egress', 12, 8),
+                        (fresh_ts // 60, 'transport', 30, 40),
+                    ],
+                )
+                # Hourly table retains the 48h+ record (within 31-day retention)
+                hour_rows = ledger.db.execute(
+                    'SELECT hour, upload FROM usage WHERE route = "transport" ORDER BY hour'
+                ).fetchall()
+                self.assertEqual(len(hour_rows), 2)
+                self.assertEqual(hour_rows[0][1], 10)
+            finally:
+                ledger.close()
+
 
 class AdapterTrafficTests(unittest.IsolatedAsyncioTestCase):
     async def test_meter_uses_forwarded_payload_sizes_in_both_directions(self):

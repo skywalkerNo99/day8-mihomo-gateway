@@ -16,6 +16,16 @@ func formatShortClock(_ value: TimeInterval) -> String {
     Date(timeIntervalSince1970: value).formatted(date: .omitted, time: .shortened)
 }
 
+func formatGranularityLabel(_ minutes: Int) -> String {
+    if minutes >= 1440 {
+        return "\(minutes / 1440) 天"
+    }
+    if minutes >= 60 {
+        return "\(minutes / 60) 小时"
+    }
+    return "\(minutes) 分钟"
+}
+
 func formatRouteLabel(_ route: String) -> String {
     switch route {
     case "Day8-native": return "Day8"
@@ -44,12 +54,14 @@ struct TrafficQueryRequest: Encodable {
     var start: Int64?
     var end: Int64?
     var includeCurrent: Bool
+    var bucketMinutes: Int?
     var query: String
     var targetKind: String
     var route: String
     var source: String
     var sortBy: String
     var limit: Int
+    var lockedStart: Int64?
     var lockedHour: Int64?
     var drilldownTarget: String?
 }
@@ -80,6 +92,7 @@ struct TrafficQueryResult: Decodable {
         let start: TimeInterval
         let end: TimeInterval
         let hours: Int
+        let minutes: Int?
         let upload: Int64
         let download: Int64
         let total: Int64
@@ -124,7 +137,14 @@ struct TrafficQueryResult: Decodable {
     let asOf: TimeInterval
     let includeCurrent: Bool
     let bucketHours: Int
+    let bucketMinutes: Int?
+    let autoBucketMinutes: Int?
+    let availableBuckets: [Int]?
+    let granularityFallback: Bool?
+    let granularityReason: String?
+    let minuteDataSince: TimeInterval?
     let spanHours: Int
+    let lockedStart: TimeInterval?
     let lockedHour: TimeInterval?
     let lockedEnd: TimeInterval?
     let totalsSource: String
@@ -201,6 +221,7 @@ struct TrafficAlertsState: Decodable {
 struct TrafficFocusTarget: Equatable, Sendable {
     var subtab: Int
     var preset: String?
+    var bucketMinutes: Int?
     var lockedHour: TimeInterval?
     var drilldownTarget: String?
     var includeCurrent: Bool?
@@ -211,7 +232,8 @@ struct TrafficFocusTarget: Equatable, Sendable {
         let includesCurrent = event.bucketHour >= currentHour
         return TrafficFocusTarget(
             subtab: 0,
-            preset: event.window == "24h" ? "24h" : "24h",
+            preset: "24h",
+            bucketMinutes: event.window == "1h" ? 60 : nil,
             lockedHour: event.window == "1h" ? event.bucketHour : nil,
             drilldownTarget: usableTarget,
             includeCurrent: includesCurrent
@@ -227,7 +249,8 @@ struct TrafficFocusTarget: Equatable, Sendable {
         let includesCurrent = bucketHour.map { $0 >= currentHour }
         return TrafficFocusTarget(
             subtab: 0,
-            preset: window == "24h" ? "24h" : "24h",
+            preset: "24h",
+            bucketMinutes: window == "1h" ? 60 : nil,
             lockedHour: window == "1h" ? bucketHour : nil,
             drilldownTarget: usableTarget,
             includeCurrent: includesCurrent
