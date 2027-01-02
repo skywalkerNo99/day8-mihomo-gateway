@@ -304,93 +304,6 @@ struct TrafficView: View {
         return nil
     }
 
-    private func trendChart(_ q: TrafficQueryResult) -> some View {
-        let peak = max(q.buckets.map(\.total).max() ?? 0, 1)
-        let effectiveMinutes = q.bucketMinutes ?? max(60, q.bucketHours * 60)
-        let lockStartVal = q.lockedStart ?? q.lockedHour
-        let barSpacing: CGFloat = q.buckets.count > 48 ? 1 : (q.buckets.count > 24 ? 2 : 3)
-        let note = fallbackNote(q)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("流量趋势（每柱 \(formatGranularityLabel(effectiveMinutes))）").font(.headline)
-                if let lockStartVal {
-                    let lockEnd = q.lockedEnd ?? (lockStartVal + TimeInterval(effectiveMinutes) * 60)
-                    HStack(spacing: 5) {
-                        Text("已锁定 \(formatTrafficStamp(lockStartVal)) – \(formatShortClock(lockEnd))")
-                            .font(.caption.weight(.medium))
-                        Button {
-                            lockedStart = nil
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除锁定时间段")
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.15), in: Capsule())
-                } else if let note {
-                    Text(note)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.10), in: Capsule())
-                }
-                Spacer()
-                Label("上传", systemImage: "square.fill").font(.caption).foregroundStyle(.teal)
-                Label("下载", systemImage: "square.fill").font(.caption).foregroundStyle(.blue)
-                Text("点击柱体锁定/取消锁定").font(.caption2).foregroundStyle(.secondary)
-            }
-            HStack(alignment: .bottom, spacing: barSpacing) {
-                ForEach(q.buckets) { bucket in
-                    let isSelected = lockStartVal.map { bucket.start <= $0 && $0 < bucket.end } ?? false
-                    let isDimmed = lockStartVal != nil && !isSelected
-                    let desc = bucket.recorded
-                        ? "上传 \(formatTrafficBytes(bucket.upload)) · 下载 \(formatTrafficBytes(bucket.download))"
-                        : "无记录"
-                    Button {
-                        lockedStart = isSelected ? nil : bucket.start
-                    } label: {
-                        VStack(spacing: 0) {
-                            if bucket.recorded && bucket.total > 0 {
-                                Rectangle().fill(Color.teal)
-                                    .frame(height: max(bucket.upload > 0 ? 2 : 0, 82 * CGFloat(bucket.upload) / CGFloat(peak)))
-                                Rectangle().fill(Color.blue)
-                                    .frame(height: max(bucket.download > 0 ? 2 : 0, 82 * CGFloat(bucket.download) / CGFloat(peak)))
-                            } else {
-                                Rectangle().fill(Color.secondary.opacity(0.30)).frame(height: 2)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 86, alignment: .bottom)
-                        .padding(.horizontal, q.buckets.count > 48 ? 0 : 1)
-                        .opacity(isDimmed ? 0.40 : 1.0)
-                        .background(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 2)
-                                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("\(formatTrafficStamp(bucket.start)) – \(formatShortClock(bucket.end)) · \(desc)")
-                    .accessibilityLabel("\(formatTrafficStamp(bucket.start)) · \(desc)")
-                }
-            }
-            HStack {
-                Text(formatTrafficStamp(q.start))
-                Spacer()
-                Text("共 \(q.buckets.count) 柱")
-                Spacer()
-                Text(formatTrafficStamp(q.end))
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-            .monospacedDigit()
-        }
-        .padding(10)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.secondary.opacity(0.16)))
-    }
-
     private func routeSummaryView(_ routes: [TrafficQueryResult.RouteRow]) -> some View {
         let totalAll = max(routes.reduce(Int64(0)) { $0 + $1.total }, 1)
         return VStack(alignment: .leading, spacing: 6) {
@@ -421,7 +334,6 @@ struct TrafficView: View {
     }
 
     private func drilldownCard(_ d: TrafficQueryResult.Drilldown) -> some View {
-        let peakVal = max(d.buckets.map(\.total).max() ?? 0, 1)
         return GroupBox {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -447,22 +359,7 @@ struct TrafficView: View {
                     }
                     Spacer()
                 }
-                HStack(alignment: .bottom, spacing: 2) {
-                    ForEach(d.buckets) { b in
-                        VStack(spacing: 0) {
-                            if b.total > 0 {
-                                Rectangle().fill(Color.teal)
-                                    .frame(height: 36 * CGFloat(b.upload) / CGFloat(peakVal))
-                                Rectangle().fill(Color.blue)
-                                    .frame(height: 36 * CGFloat(b.download) / CGFloat(peakVal))
-                            } else {
-                                Rectangle().fill(Color.secondary.opacity(0.25)).frame(height: 1)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .bottom)
-                        .help("\(formatTrafficStamp(b.start)) – \(formatShortClock(b.end)) · ↑\(formatTrafficBytes(b.upload)) ↓\(formatTrafficBytes(b.download))")
-                    }
-                }
+                GrafanaMiniChart(buckets: d.buckets)
                 HStack(alignment: .top, spacing: 24) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("链路分布").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -653,7 +550,7 @@ struct TrafficView: View {
                                    note: "下载 \(formatTrafficBytes(q.summary.residualDownload))", accent: .orange)
                     }
 
-                    trendChart(q)
+                    GrafanaTrafficChart(result: q, lockedStart: $lockedStart, fallbackNote: fallbackNote(q))
 
                     if !q.routes.isEmpty {
                         routeSummaryView(q.routes)
