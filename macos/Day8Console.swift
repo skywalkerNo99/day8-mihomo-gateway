@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import SwiftUI
+import UserNotifications
 
 private let support = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Day8Gateway")
@@ -12,6 +13,8 @@ struct Route: Decodable, Identifiable {
 
 struct Reply: Decodable {
     var traffic: TrafficReport?
+    var query: TrafficQueryResult?
+    var trafficAlerts: TrafficAlertsState?
     var residual: ResidualFields?
     var domainRules: [DomainRule]?
     var protectedDomains: [String]?
@@ -86,7 +89,10 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
     }.value
 }
 
-@MainActor private final class Dashboard: ObservableObject {
+@MainActor final class Dashboard: ObservableObject {
+    @Published var selectedTab = 0
+    @Published var trafficAlerts: TrafficAlertsState?
+    @Published var pendingTrafficFocus: TrafficFocusTarget?
     @Published var savedRoutes = [Route]()
     @Published var official: [VendorRoute]?
     @Published var officialTime: Date?
@@ -123,7 +129,17 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
     var isDirectMode: Bool { routingMode == "direct" }
     var isDay8Degraded: Bool { !isDirectMode && degradedNodes.contains("Day8-native") }
     var isResidualDegraded: Bool { !isDirectMode && degradedNodes.contains("Residual-egress") }
-    var hasAlert: Bool { !serviceReachable || (!isDirectMode && !degradedNodes.isEmpty) }
+    var trafficUnreadCount: Int { trafficAlerts?.unreadCount ?? 0 }
+    var hasTrafficAlert: Bool { trafficUnreadCount > 0 }
+    var hasCriticalTrafficAlert: Bool {
+        trafficAlerts?.activeAlerts.contains(where: \.isCritical) ?? false
+    }
+    var topActiveTrafficAlert: TrafficAlertEvent? {
+        guard let active = trafficAlerts?.activeAlerts, !active.isEmpty else { return nil }
+        return active.first(where: \.isCritical) ?? active.first
+    }
+    var hasHealthAlert: Bool { !serviceReachable || (!isDirectMode && !degradedNodes.isEmpty) }
+    var hasAlert: Bool { hasHealthAlert || hasTrafficAlert }
 
     var visibleRoutes: [Route] {
         guard let official else { return savedRoutes }
@@ -229,15 +245,62 @@ func runBridge(_ arguments: [String], input: Data? = nil) async throws -> Reply 
         applyHealth(reply)
     }
 
+    func pollTrafficAlerts(evaluate: Bool = false) async {
+        let args = evaluate ? ["traffic-alerts", "--evaluate"] : ["traffic-alerts"]
+        if let reply = try? await runBridge(args), reply.ok, let state = reply.trafficAlerts {
+            trafficAlerts = state
+            TrafficNotificationManager.shared.notifyIfNeeded(state: state)
+        }
+    }
+
+    func applyTrafficAlertAction(_ payload: [String: Any]) async -> String? {
+        do {
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let reply = try await runBridge(["traffic-alerts-action"], input: body)
+            if reply.ok, let state = reply.trafficAlerts {
+                trafficAlerts = state
+                TrafficNotificationManager.shared.notifyIfNeeded(state: state)
+                return nil
+            }
+            return reply.error ?? "告警操作失败。"
+        } catch {
+            return "无法连接后台网关服务。"
+        }
+    }
+
+    func saveTrafficAlertRules(_ payload: [String: Any]) async -> String? {
+        do {
+            let body = try JSONSerialization.data(withJSONObject: payload)
+            let reply = try await runBridge(["traffic-alerts-rules"], input: body)
+            if reply.ok, let state = reply.trafficAlerts {
+                trafficAlerts = state
+                TrafficNotificationManager.shared.notifyIfNeeded(state: state)
+                return nil
+            }
+            return reply.error ?? "保存规则失败。"
+        } catch {
+            return "无法连接后台网关服务。"
+        }
+    }
+
+    func openTrafficMonitor(focus: TrafficFocusTarget? = nil) {
+        selectedTab = 6
+        if let focus {
+            pendingTrafficFocus = focus
+        }
+    }
+
     func startBackgroundMonitor() {
         guard monitorTask == nil else { return }
         monitorTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.pollHealthStatus()
+            await self.pollTrafficAlerts()
             await self.readRoutes()
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
                 await self.pollHealthStatus()
+                await self.pollTrafficAlerts()
             }
         }
     }
@@ -595,8 +658,8 @@ private struct Panel: View {
     @AppStorage("dockerContext") private var context = ""
     @State private var contexts = [String]()
     @State private var editingResidual = false
-    @State private var tab = 0
     var body: some View {
+        let tab = model.selectedTab
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
                 if let icon = NSApp.applicationIconImage {
@@ -620,16 +683,35 @@ private struct Panel: View {
                 if model.checking || model.busy { ProgressView().controlSize(.small) }
             }
             if !model.routingError.isEmpty { Text(model.routingError).foregroundStyle(.red) }
-            Picker("视图", selection: $tab) {
+            Picker("视图", selection: $model.selectedTab) {
                 Text("线路监测").tag(0)
                 Text("Day8 线路").tag(3)
                 Text("域名路由").tag(4)
                 Text("连接日志").tag(5)
-                Text("流量统计").tag(6)
+                Text(model.trafficUnreadCount > 0 ? "流量统计 (\(model.trafficUnreadCount))" : "流量统计").tag(6)
                 Text("配置与账户").tag(1)
                 Text("Linux 容器").tag(2)
             }.pickerStyle(.segmented).labelsHidden()
             if tab == 0 {
+                if let top = model.topActiveTrafficAlert, model.trafficUnreadCount > 0 {
+                    Button {
+                        model.openTrafficMonitor(focus: TrafficFocusTarget.forEvent(top))
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: top.isCritical ? "exclamationmark.triangle.fill" : "bell.badge.fill")
+                                .foregroundStyle(top.isCritical ? Color.red : Color.orange)
+                            Text("流量告警（\(model.trafficUnreadCount) 条未读）：\(top.ruleName) · \(formatTrafficBytes(top.actualBytes))")
+                                .font(.callout)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("查看排查 →").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(8)
+                        .background((top.isCritical ? Color.red : Color.orange).opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder((top.isCritical ? Color.red : Color.orange).opacity(0.30)))
+                    }
+                    .buttonStyle(.plain)
+                }
                 LANProxyView()
                 if let device = model.snapshot?.systemTunnel {
                     Label(device == "utun63" ? "整机 TUN 已接管 · " + device : "整机路由待检查 · " + device,
@@ -683,7 +765,7 @@ private struct Panel: View {
                     Text("本次未能读取测速结果，可点「立即测速」重试。").foregroundStyle(.secondary)
                 }
             } else if tab == 6 {
-                TrafficView()
+                TrafficView(model: model)
             } else if tab == 4 {
                 DomainRulesView()
             } else if tab == 5 {
@@ -709,7 +791,7 @@ private struct Panel: View {
                 Button("导入账号线路列表 JSON…") {
                     let panel = NSOpenPanel()
                     if panel.runModal() == .OK, let url = panel.url {
-                        tab = 3
+                        model.selectedTab = 3
                         Task { await model.manageRoutes(["import-routes", url.path]) }
                     }
                 }.disabled(model.busy)
@@ -877,12 +959,13 @@ private enum LoginAutoStart {
     }
 }
 
-@MainActor private final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+@MainActor private final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, ObservableObject {
     static let hideDockKey = "alwaysHideDockIcon"
     @Published var alwaysHideDockIcon = UserDefaults.standard.bool(forKey: hideDockKey)
     @Published var launchAtLogin: Bool
     @Published var launchAtLoginError = ""
     var reopenAction: (() -> Void)?
+    var onOpenTrafficAlert: ((TrafficFocusTarget) -> Void)?
     private var closeObserver: NSObjectProtocol?
     private var windowShowObserver: NSObjectProtocol?
     private var suppressInitialWindow = CommandLine.arguments.contains("--background")
@@ -923,6 +1006,7 @@ private enum LoginAutoStart {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        TrafficNotificationManager.shared.configure(delegate: self)
         if alwaysHideDockIcon || suppressInitialWindow {
             NSApp.setActivationPolicy(.accessory)
         }
@@ -961,6 +1045,26 @@ private enum LoginAutoStart {
                 }
             }
         }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let focus = TrafficFocusTarget.fromNotification(userInfo: response.notification.request.content.userInfo)
+        Task { @MainActor [weak self] in
+            self?.onOpenTrafficAlert?(focus)
+        }
+        completionHandler()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1074,6 +1178,38 @@ private enum LoginAutoStart {
             .disabled(model.checking)
     }
 
+    @ViewBuilder private var menuTrafficSection: some View {
+        if let alerts = model.trafficAlerts {
+            Text("本小时上传 \(formatTrafficBytes(alerts.currentHourUpload)) · 24h 上传 \(formatTrafficBytes(alerts.rolling24hUpload))")
+            if model.trafficUnreadCount > 0 {
+                Text("⚠ 流量告警（\(model.trafficUnreadCount) 条未读）")
+                if let top = model.topActiveTrafficAlert {
+                    let targetInfo = (top.topTarget.isEmpty || top.topTarget == "(unknown)") ? "" : " · \(top.topTarget)"
+                    Text("\(top.ruleName) · \(formatTrafficBytes(top.actualBytes))\(targetInfo)")
+                    Button("定位排查流量告警") {
+                        model.openTrafficMonitor(focus: TrafficFocusTarget.forEvent(top))
+                        delegate.showWindow(using: openWindow)
+                    }
+                }
+                Button("确认全部流量告警") {
+                    Task { _ = await model.applyTrafficAlertAction(["action": "ack-all"]) }
+                }
+                Button("静音流量告警 1 小时") {
+                    Task { _ = await model.applyTrafficAlertAction(["action": "mute", "minutes": 60]) }
+                }
+            } else if alerts.isGloballyMuted, let until = alerts.mutedUntil {
+                Text("流量告警已静音至 \(formatShortClock(until))")
+                Button("取消流量告警静音") {
+                    Task { _ = await model.applyTrafficAlertAction(["action": "unmute"]) }
+                }
+            }
+        }
+        Button("打开流量统计") {
+            model.openTrafficMonitor(focus: TrafficFocusTarget(subtab: 0))
+            delegate.showWindow(using: openWindow)
+        }
+    }
+
     var body: some Scene {
         Window("Day8 Gateway", id: "gateway") {
             Panel(model: model) {
@@ -1082,6 +1218,10 @@ private enum LoginAutoStart {
             .onAppear {
                 model.startBackgroundMonitor()
                 delegate.reopenAction = { [openWindow, delegate] in
+                    delegate.showWindow(using: openWindow)
+                }
+                delegate.onOpenTrafficAlert = { [model, openWindow, delegate] focus in
+                    model.openTrafficMonitor(focus: focus)
                     delegate.showWindow(using: openWindow)
                 }
                 if delegate.isSuppressingInitialWindow {
@@ -1096,6 +1236,8 @@ private enum LoginAutoStart {
         }
         MenuBarExtra {
             menuStatusSection
+            Divider()
+            menuTrafficSection
             Divider()
             Button("打开管理窗口") {
                 delegate.showWindow(using: openWindow)
@@ -1123,12 +1265,18 @@ private enum LoginAutoStart {
             Divider()
             Button("退出管理界面（网关继续运行）") { NSApp.terminate(nil) }
         } label: {
-            if model.hasAlert {
+            if model.hasHealthAlert || model.hasCriticalTrafficAlert {
                 HStack(spacing: 2) {
                     Image(nsImage: menuBarIcon())
                     Image(systemName: "exclamationmark.triangle.fill")
                 }
-                .accessibilityLabel("Day8 Gateway 异常")
+                .accessibilityLabel(model.hasHealthAlert ? "Day8 Gateway 异常" : "Day8 Gateway 有 \(model.trafficUnreadCount) 条流量严重告警")
+            } else if model.hasTrafficAlert {
+                HStack(spacing: 2) {
+                    Image(nsImage: menuBarIcon())
+                    Image(systemName: "bell.badge.fill")
+                }
+                .accessibilityLabel("Day8 Gateway 有 \(model.trafficUnreadCount) 条流量告警")
             } else {
                 Image(nsImage: menuBarIcon())
                     .accessibilityLabel("Day8 Gateway")
